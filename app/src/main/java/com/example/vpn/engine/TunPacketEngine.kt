@@ -11,6 +11,7 @@ import com.example.model.RouteOutcome
 import com.example.model.RoutingRule
 import com.example.model.RoutingRuleAction
 import com.example.proxy.DnsPacketParser
+import com.example.proxy.LocalProbeEvaluator
 import com.example.proxy.ProxyClientFactory
 import com.example.proxy.ProxyStream
 import com.example.proxy.ProxyTelemetryBus
@@ -31,18 +32,35 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStream
+import java.net.ConnectException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.NoRouteToHostException
 import java.net.Socket
+import java.net.SocketTimeoutException
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLException
+import javax.net.ssl.SSLHandshakeException
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
 
 class TunPacketEngine(
     private val vpnService: VpnService,
@@ -57,6 +75,15 @@ class TunPacketEngine(
         LOCAL_DIRECT,
         REMOTE_PROXY,
         BOTH_FAILED_LOCAL
+    }
+
+    private sealed interface LocalProbeOutcome {
+        data class Reachable(
+            val detail: String,
+            val stream: SocketProxyStream? = null
+        ) : LocalProbeOutcome
+
+        data class Unreachable(val reason: String) : LocalProbeOutcome
     }
 
     private val engineExceptionHandler = CoroutineExceptionHandler { _, throwable ->
@@ -461,15 +488,17 @@ class TunPacketEngine(
                 stream to RouteOutcome.RULE_PROXY
             }
             RoutingRuleAction.AUTO -> {
-                openWithAutoProbe(targetLabel, dstHost, dstPort)
+                openWithAutoProbe(domain, targetLabel, dstHost, dstPort, dstIp)
             }
         }
     }
 
     private suspend fun openWithAutoProbe(
+        domain: String?,
         targetLabel: String,
         dstHost: String,
-        dstPort: Int
+        dstPort: Int,
+        dstIp: Int
     ): Pair<ProxyStream, RouteOutcome> {
         val latestEpoch = ProxyTelemetryBus.probeCacheEpoch.get()
         if (seenCacheEpoch.getAndSet(latestEpoch) != latestEpoch) {
@@ -496,23 +525,24 @@ class TunPacketEngine(
         }
 
         try {
-            // Step 1: First-time connection tests local network reachability
-            val localAttempt = runCatching {
-                connectLocalSocket(dstHost, dstPort, LOCAL_PROBE_TIMEOUT_MS)
-            }
-            val localStream = localAttempt.getOrNull()
-            if (localStream != null) {
+            // Step 1: First-time connection tests local reachability (TCP + HTTP/HTTPS L7 check)
+            val localProbe = probeLocalTarget(domain, dstHost, dstPort, dstIp)
+            if (localProbe is LocalProbeOutcome.Reachable) {
+                val localStream = localProbe.stream
+                    ?: connectLocalSocket(dstHost, dstPort, LOCAL_CONNECT_TIMEOUT_MS)
                 probeCache[cacheKey] = ProbeDecision.LOCAL_DIRECT
                 myDeferred.complete(ProbeDecision.LOCAL_DIRECT)
                 ProxyTelemetryBus.recordRouteEvent(targetLabel, dstHost, dstPort, RouteOutcome.AUTO_LOCAL)
                 ProxyTelemetryBus.log(
                     LogLevel.PROTOCOL,
                     "分流探测",
-                    "首次连接 $targetLabel:$dstPort -> 本地网络可达，自动添加本地直连规则"
+                    "首次连接 $targetLabel:$dstPort -> 本地可达 (${localProbe.detail})，自动添加本地直连规则"
                 )
-                persistAutoRule(cacheKey, RoutingRuleAction.DIRECT, "首次探测: 本地可达，直连")
+                persistAutoRule(cacheKey, RoutingRuleAction.DIRECT, "首次探测: 本地可达 (${localProbe.detail})")
                 return localStream to RouteOutcome.AUTO_LOCAL
             }
+
+            val localReason = (localProbe as LocalProbeOutcome.Unreachable).reason
 
             // Step 2: Local unreachable -> try remote proxy server
             val remoteAttempt = runCatching {
@@ -530,9 +560,9 @@ class TunPacketEngine(
                 ProxyTelemetryBus.log(
                     LogLevel.PROTOCOL,
                     "分流探测",
-                    "首次连接 $targetLabel:$dstPort -> 本地不可达，自动添加服务端转发规则"
+                    "首次连接 $targetLabel:$dstPort -> $localReason，自动添加服务端转发规则"
                 )
-                persistAutoRule(cacheKey, RoutingRuleAction.PROXY, "首次探测: 本地不可达，服务端转发")
+                persistAutoRule(cacheKey, RoutingRuleAction.PROXY, "首次探测: $localReason，已切远程")
                 return remoteStream to RouteOutcome.AUTO_PROXY
             }
 
@@ -543,11 +573,11 @@ class TunPacketEngine(
             ProxyTelemetryBus.log(
                 LogLevel.WARN,
                 "分流探测",
-                "首次连接 $targetLabel:$dstPort -> 本地与服务端均不可达，默认回落本地网络"
+                "首次连接 $targetLabel:$dstPort -> $localReason 且服务端不可达，默认回落本地网络"
             )
-            persistAutoRule(cacheKey, RoutingRuleAction.DIRECT, "首次探测: 均不可达，默认本地")
-            val err = localAttempt.exceptionOrNull() ?: remoteAttempt.exceptionOrNull()
-            throw IllegalStateException("本地与服务端均不可达 ($targetLabel:$dstPort): ${err?.message}")
+            persistAutoRule(cacheKey, RoutingRuleAction.DIRECT, "首次探测: 均不可达($localReason)，默认本地")
+            val err = remoteAttempt.exceptionOrNull()
+            throw IllegalStateException("本地($localReason)与服务端均不可达 ($targetLabel:$dstPort): ${err?.message}")
         } catch (t: Throwable) {
             if (!myDeferred.isCompleted) {
                 myDeferred.complete(ProbeDecision.BOTH_FAILED_LOCAL)
@@ -555,6 +585,183 @@ class TunPacketEngine(
             throw t
         } finally {
             inflightProbes.remove(cacheKey, myDeferred)
+        }
+    }
+
+    private fun probeLocalTarget(
+        domain: String?,
+        dstHost: String,
+        dstPort: Int,
+        dstIp: Int
+    ): LocalProbeOutcome {
+        return when {
+            LocalProbeEvaluator.isHttpPort(dstPort) -> probeHttpLocal(domain, dstHost, dstPort)
+            LocalProbeEvaluator.isHttpsPort(dstPort) -> probeHttpsLocal(domain, dstHost, dstPort, dstIp)
+            else -> runCatching {
+                val stream = connectLocalSocket(dstHost, dstPort, LOCAL_PROBE_TIMEOUT_MS)
+                LocalProbeOutcome.Reachable("端口可达", stream)
+            }.getOrElse { err ->
+                LocalProbeOutcome.Unreachable(describeProbeException(err))
+            }
+        }
+    }
+
+    private fun probeHttpLocal(domain: String?, dstHost: String, dstPort: Int): LocalProbeOutcome {
+        val rawSocket = Socket()
+        return try {
+            if (!protectSocket(rawSocket)) {
+                return LocalProbeOutcome.Unreachable("本地探测 protect() 失败")
+            }
+            rawSocket.tcpNoDelay = true
+            rawSocket.soTimeout = LOCAL_PROBE_TIMEOUT_MS
+            rawSocket.connect(InetSocketAddress(dstHost, dstPort), LOCAL_PROBE_TIMEOUT_MS)
+
+            val hostHeader = domain ?: dstHost
+            val out = rawSocket.getOutputStream()
+            out.write(LocalProbeEvaluator.buildHeadProbeRequest(hostHeader))
+            out.flush()
+
+            val (statusLine, locationHeader) = readHttpStatusAndLocation(rawSocket.getInputStream())
+            val code = LocalProbeEvaluator.parseHttpStatusCode(statusLine)
+                ?: return LocalProbeOutcome.Unreachable("本地 HTTP 响应无效或被重置")
+            if (LocalProbeEvaluator.isBlockedOrUnreachableHttpStatus(code)) {
+                return LocalProbeOutcome.Unreachable("本地返回 HTTP $code")
+            }
+            if (LocalProbeEvaluator.isLoopbackHijackRedirect(code, locationHeader)) {
+                return LocalProbeOutcome.Unreachable("本地 HTTP 重定向劫持 ($code)")
+            }
+
+            runCatching { rawSocket.close() }
+            val liveStream = connectLocalSocket(dstHost, dstPort, LOCAL_CONNECT_TIMEOUT_MS)
+            LocalProbeOutcome.Reachable("HTTP $code", liveStream)
+        } catch (t: Throwable) {
+            LocalProbeOutcome.Unreachable(describeProbeException(t))
+        } finally {
+            runCatching { rawSocket.close() }
+        }
+    }
+
+    private fun probeHttpsLocal(
+        domain: String?,
+        dstHost: String,
+        dstPort: Int,
+        dstIp: Int
+    ): LocalProbeOutcome {
+        val rawSocket = Socket()
+        var sslSocket: SSLSocket? = null
+        var ownershipTransferred = false
+        return try {
+            if (!protectSocket(rawSocket)) {
+                return LocalProbeOutcome.Unreachable("本地探测 protect() 失败")
+            }
+            rawSocket.tcpNoDelay = true
+            rawSocket.soTimeout = LOCAL_PROBE_TIMEOUT_MS
+            rawSocket.connect(InetSocketAddress(dstHost, dstPort), LOCAL_PROBE_TIMEOUT_MS)
+
+            if (domain.isNullOrBlank()) {
+                // Without SNI domain, keep raw TCP socket to avoid false CDN 403/handshake rejection
+                val stream = SocketProxyStream(rawSocket)
+                ownershipTransferred = true
+                return LocalProbeOutcome.Reachable("HTTPS 端口可达", stream)
+            }
+
+            val isPrivateLan = IpPacketCodec.isPrivateOrReservedIp(dstIp)
+            val factory = if (isPrivateLan) {
+                createTrustAllSslSocketFactory()
+            } else {
+                SSLSocketFactory.getDefault() as SSLSocketFactory
+            }
+
+            sslSocket = (factory.createSocket(rawSocket, domain, dstPort, true) as SSLSocket).apply {
+                useClientMode = true
+                soTimeout = LOCAL_PROBE_TIMEOUT_MS
+                val params = sslParameters
+                params.serverNames = listOf(SNIHostName(domain))
+                sslParameters = params
+            }
+            sslSocket.startHandshake()
+
+            if (!isPrivateLan && !HttpsURLConnection.getDefaultHostnameVerifier().verify(domain, sslSocket.session)) {
+                return LocalProbeOutcome.Unreachable("本地 HTTPS 证书域名不匹配")
+            }
+
+            val out = sslSocket.getOutputStream()
+            out.write(LocalProbeEvaluator.buildHeadProbeRequest(domain))
+            out.flush()
+
+            val (statusLine, locationHeader) = readHttpStatusAndLocation(sslSocket.getInputStream())
+            val code = LocalProbeEvaluator.parseHttpStatusCode(statusLine)
+                ?: return LocalProbeOutcome.Unreachable("本地 HTTPS 无有效响应或被重置")
+            if (LocalProbeEvaluator.isBlockedOrUnreachableHttpStatus(code)) {
+                return LocalProbeOutcome.Unreachable("本地返回 HTTPS $code")
+            }
+            if (LocalProbeEvaluator.isLoopbackHijackRedirect(code, locationHeader)) {
+                return LocalProbeOutcome.Unreachable("本地 HTTPS 重定向劫持 ($code)")
+            }
+
+            runCatching { sslSocket.close() }
+            val liveStream = connectLocalSocket(dstHost, dstPort, LOCAL_CONNECT_TIMEOUT_MS)
+            LocalProbeOutcome.Reachable("HTTPS $code", liveStream)
+        } catch (t: Throwable) {
+            LocalProbeOutcome.Unreachable(describeProbeException(t))
+        } finally {
+            if (!ownershipTransferred) {
+                runCatching { sslSocket?.close() }
+                runCatching { rawSocket.close() }
+            }
+        }
+    }
+
+    private fun readHttpStatusAndLocation(input: InputStream): Pair<String?, String?> {
+        val buffered = BufferedInputStream(input, 4096)
+        val headerBuf = ByteArrayOutputStream(1024)
+        var prev1 = 0
+        var prev2 = 0
+        var prev3 = 0
+        while (headerBuf.size() < 8192) {
+            val b = buffered.read()
+            if (b < 0) break
+            headerBuf.write(b)
+            // Stop at \r\n\r\n or \n\n so Keep-Alive connections return immediately
+            if ((prev3 == '\r'.code && prev2 == '\n'.code && prev1 == '\r'.code && b == '\n'.code) ||
+                (prev1 == '\n'.code && b == '\n'.code)
+            ) {
+                break
+            }
+            prev3 = prev2
+            prev2 = prev1
+            prev1 = b
+        }
+        val text = headerBuf.toString(Charsets.ISO_8859_1.name())
+        if (text.isBlank()) return null to null
+        val lines = text.lineSequence().toList()
+        val statusLine = lines.firstOrNull { it.isNotBlank() }
+        val locationHeader = lines.firstOrNull {
+            it.startsWith("location:", ignoreCase = true)
+        }?.substringAfter(':')?.trim()
+        return statusLine to locationHeader
+    }
+
+    private fun createTrustAllSslSocketFactory(): SSLSocketFactory {
+        val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
+            override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
+            override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
+            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+        })
+        return SSLContext.getInstance("TLS").apply {
+            init(null, trustAll, SecureRandom())
+        }.socketFactory
+    }
+
+    private fun describeProbeException(t: Throwable): String {
+        val root = generateSequence(t) { it.cause }.lastOrNull() ?: t
+        return when {
+            t is SocketTimeoutException || root is SocketTimeoutException -> "本地连接或响应超时"
+            t is ConnectException || root is ConnectException -> "本地端口拒绝连接"
+            t is NoRouteToHostException || root is NoRouteToHostException -> "本地网络/网关不可达"
+            t is SSLHandshakeException || t is SSLException -> "本地 TLS/HTTPS 握手失败"
+            t is EOFException || root is EOFException -> "本地连接被对端重置"
+            else -> "本地不可达 (${root.message ?: t.javaClass.simpleName})"
         }
     }
 

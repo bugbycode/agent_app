@@ -8,6 +8,7 @@ import com.example.proxy.BugByCodeCodec.Frame
 import com.example.proxy.BugByCodeCodec.FrameType
 import com.example.proxy.DnsPacketParser
 import com.example.proxy.HttpConnectTunnelClient
+import com.example.proxy.LocalProbeEvaluator
 import com.example.proxy.RoutingRuleMatcher
 import com.example.proxy.Socks5TunnelClient
 import com.example.vpn.packet.IpPacketCodec
@@ -355,5 +356,37 @@ class ProxyProtocolUnitTest {
         requireNotNull(parsed)
         assertEquals("example.com", parsed.first)
         assertEquals(listOf(IpPacketCodec.ipStringToInt("93.184.216.34")), parsed.second)
+    }
+
+    @Test
+    fun `local probe evaluator flags 403 gateway errors and loopback hijacks as unreachable`() {
+        assertTrue(LocalProbeEvaluator.isHttpPort(80))
+        assertTrue(LocalProbeEvaluator.isHttpsPort(443))
+        assertFalse(LocalProbeEvaluator.isHttpsPort(22))
+
+        assertEquals(403, LocalProbeEvaluator.parseHttpStatusCode("HTTP/1.1 403 Forbidden"))
+        assertEquals(502, LocalProbeEvaluator.parseHttpStatusCode("HTTP/2 502 Bad Gateway"))
+        assertNull(LocalProbeEvaluator.parseHttpStatusCode("GARBAGE"))
+
+        // Blocked & gateway unreachable codes must fail local probe -> fall over to proxy
+        assertTrue(LocalProbeEvaluator.isBlockedOrUnreachableHttpStatus(403))
+        assertTrue(LocalProbeEvaluator.isBlockedOrUnreachableHttpStatus(407))
+        assertTrue(LocalProbeEvaluator.isBlockedOrUnreachableHttpStatus(451))
+        assertTrue(LocalProbeEvaluator.isBlockedOrUnreachableHttpStatus(502))
+        assertTrue(LocalProbeEvaluator.isBlockedOrUnreachableHttpStatus(503))
+        assertTrue(LocalProbeEvaluator.isBlockedOrUnreachableHttpStatus(504))
+        assertTrue(LocalProbeEvaluator.isBlockedOrUnreachableHttpStatus(522))
+
+        // Normal application statuses are locally reachable
+        assertFalse(LocalProbeEvaluator.isBlockedOrUnreachableHttpStatus(200))
+        assertFalse(LocalProbeEvaluator.isBlockedOrUnreachableHttpStatus(301))
+        assertFalse(LocalProbeEvaluator.isBlockedOrUnreachableHttpStatus(302))
+        assertFalse(LocalProbeEvaluator.isBlockedOrUnreachableHttpStatus(401))
+        assertFalse(LocalProbeEvaluator.isBlockedOrUnreachableHttpStatus(404))
+        assertFalse(LocalProbeEvaluator.isBlockedOrUnreachableHttpStatus(405))
+
+        // Loopback redirect hijack detection
+        assertTrue(LocalProbeEvaluator.isLoopbackHijackRedirect(302, "http://127.0.0.1/blocked"))
+        assertFalse(LocalProbeEvaluator.isLoopbackHijackRedirect(302, "https://www.example.com/"))
     }
 }

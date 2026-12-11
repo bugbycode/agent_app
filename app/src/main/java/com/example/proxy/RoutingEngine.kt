@@ -304,3 +304,48 @@ object DnsPacketParser {
         return sb.toString() to nextOffsetAfterName
     }
 }
+
+object LocalProbeEvaluator {
+    private val HTTP_PORTS = setOf(80, 8080, 8000, 8008, 8880)
+    private val HTTPS_PORTS = setOf(443, 8443)
+
+    fun isHttpPort(port: Int): Boolean = port in HTTP_PORTS
+
+    fun isHttpsPort(port: Int): Boolean = port in HTTPS_PORTS
+
+    fun parseHttpStatusCode(statusLine: String?): Int? {
+        if (statusLine.isNullOrBlank()) return null
+        val trimmed = statusLine.trim()
+        if (!trimmed.startsWith("HTTP/", ignoreCase = true)) return null
+        val parts = trimmed.split(Regex("\\s+"))
+        if (parts.size < 2) return null
+        return parts[1].toIntOrNull()?.takeIf { it in 100..599 }
+    }
+
+    fun isBlockedOrUnreachableHttpStatus(statusCode: Int): Boolean {
+        return statusCode == 403 ||
+            statusCode == 407 ||
+            statusCode == 451 ||
+            statusCode in 502..599
+    }
+
+    fun isLoopbackHijackRedirect(statusCode: Int, locationHeader: String?): Boolean {
+        if (statusCode !in 300..399 || locationHeader.isNullOrBlank()) return false
+        val lower = locationHeader.trim().lowercase()
+        return lower.startsWith("http://127.0.0.1") ||
+            lower.startsWith("https://127.0.0.1") ||
+            lower.startsWith("http://localhost") ||
+            lower.startsWith("https://localhost") ||
+            lower.startsWith("http://0.0.0.0")
+    }
+
+    fun buildHeadProbeRequest(hostHeader: String): ByteArray {
+        return buildString {
+            append("HEAD / HTTP/1.1\r\n")
+            append("Host: ").append(hostHeader).append("\r\n")
+            append("User-Agent: Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36\r\n")
+            append("Accept: */*\r\n")
+            append("Connection: close\r\n\r\n")
+        }.toByteArray(Charsets.ISO_8859_1)
+    }
+}
