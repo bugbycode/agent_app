@@ -1,15 +1,21 @@
 package com.example
 
+import com.example.model.DefaultRoutingMode
+import com.example.model.RoutingRule
+import com.example.model.RoutingRuleAction
 import com.example.proxy.BugByCodeCodec
 import com.example.proxy.BugByCodeCodec.Frame
 import com.example.proxy.BugByCodeCodec.FrameType
+import com.example.proxy.DnsPacketParser
 import com.example.proxy.HttpConnectTunnelClient
+import com.example.proxy.RoutingRuleMatcher
 import com.example.proxy.Socks5TunnelClient
 import com.example.vpn.packet.IpPacketCodec
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
@@ -214,5 +220,140 @@ class ProxyProtocolUnitTest {
         assertEquals(58, icmp[6].toInt() and 0xFF)
         assertEquals(1, icmp[40].toInt() and 0xFF)
         assertEquals(1, icmp[41].toInt() and 0xFF)
+    }
+
+    @Test
+    fun `routing rule matcher matches domain wildcard ip cidr and falls back to default mode`() {
+        val rules = listOf(
+            RoutingRule(id = "1", pattern = "*.google.com", action = RoutingRuleAction.PROXY),
+            RoutingRule(id = "2", pattern = "api.github.com", action = RoutingRuleAction.DIRECT),
+            RoutingRule(id = "3", pattern = "192.168.10.0/24", action = RoutingRuleAction.PROXY),
+            RoutingRule(id = "4", pattern = "223.5.5.5", action = RoutingRuleAction.DIRECT)
+        )
+
+        assertEquals(
+            RoutingRuleAction.PROXY,
+            RoutingRuleMatcher.evaluate(
+                domain = "www.google.com",
+                ipInt = IpPacketCodec.ipStringToInt("142.250.1.1"),
+                rules = rules,
+                defaultMode = DefaultRoutingMode.AUTO_PROBE_LOCAL_FIRST,
+                legacyBypassLan = false
+            )
+        )
+        assertEquals(
+            RoutingRuleAction.DIRECT,
+            RoutingRuleMatcher.evaluate(
+                domain = "api.github.com",
+                ipInt = IpPacketCodec.ipStringToInt("20.205.243.168"),
+                rules = rules,
+                defaultMode = DefaultRoutingMode.PROXY_ALL,
+                legacyBypassLan = false
+            )
+        )
+        assertEquals(
+            RoutingRuleAction.PROXY,
+            RoutingRuleMatcher.evaluate(
+                domain = null,
+                ipInt = IpPacketCodec.ipStringToInt("192.168.10.88"),
+                rules = rules,
+                defaultMode = DefaultRoutingMode.DIRECT_ALL,
+                legacyBypassLan = false
+            )
+        )
+        assertEquals(
+            RoutingRuleAction.DIRECT,
+            RoutingRuleMatcher.evaluate(
+                domain = null,
+                ipInt = IpPacketCodec.ipStringToInt("223.5.5.5"),
+                rules = rules,
+                defaultMode = DefaultRoutingMode.PROXY_ALL,
+                legacyBypassLan = false
+            )
+        )
+        // Unmatched target defaults to AUTO when defaultMode is AUTO_PROBE_LOCAL_FIRST
+        assertEquals(
+            RoutingRuleAction.AUTO,
+            RoutingRuleMatcher.evaluate(
+                domain = "example.org",
+                ipInt = IpPacketCodec.ipStringToInt("93.184.216.34"),
+                rules = rules,
+                defaultMode = DefaultRoutingMode.AUTO_PROBE_LOCAL_FIRST,
+                legacyBypassLan = false
+            )
+        )
+        assertNull(RoutingRuleMatcher.validatePattern("https://*.openai.com/chat"))
+        assertNull(RoutingRuleMatcher.validatePattern("example.com:443"))
+        assertNull(RoutingRuleMatcher.validatePattern("192.168.10.5:8080"))
+        assertNotNull(RoutingRuleMatcher.validatePattern("example.com:99999"))
+        assertEquals("*.openai.com", RoutingRuleMatcher.normalizePattern("https://*.OpenAI.com/chat"))
+        assertEquals("example.com:443", RoutingRuleMatcher.normalizePattern("https://Example.com:443/api"))
+        assertEquals("192.168.10.0/24", RoutingRuleMatcher.normalizePattern("192.168.10.0/24"))
+
+        // Port-specific rules + manual override precedence over autoDetected rules
+        val portRules = listOf(
+            RoutingRule(id = "a1", pattern = "example.com:443", action = RoutingRuleAction.DIRECT, autoDetected = true),
+            RoutingRule(id = "m1", pattern = "*.example.com", action = RoutingRuleAction.PROXY, autoDetected = false),
+            RoutingRule(id = "m2", pattern = "sub.example.com:8443", action = RoutingRuleAction.DIRECT, autoDetected = false)
+        )
+        // Manual wildcard beats auto-detected host:port
+        assertEquals(
+            RoutingRuleAction.PROXY,
+            RoutingRuleMatcher.evaluate(
+                domain = "example.com",
+                ipInt = IpPacketCodec.ipStringToInt("93.184.216.34"),
+                rules = portRules,
+                defaultMode = DefaultRoutingMode.AUTO_PROBE_LOCAL_FIRST,
+                legacyBypassLan = false,
+                port = 443
+            )
+        )
+        // More specific manual host:port beats manual wildcard
+        assertEquals(
+            RoutingRuleAction.DIRECT,
+            RoutingRuleMatcher.evaluate(
+                domain = "sub.example.com",
+                ipInt = IpPacketCodec.ipStringToInt("93.184.216.34"),
+                rules = portRules,
+                defaultMode = DefaultRoutingMode.AUTO_PROBE_LOCAL_FIRST,
+                legacyBypassLan = false,
+                port = 8443
+            )
+        )
+        // Portless DNS lookup (port = null) does not match port-specific rule
+        assertFalse(RoutingRuleMatcher.matches("sub.example.com:8443", "sub.example.com", null, port = null))
+    }
+
+    @Test
+    fun `dns packet parser extracts query domain and A record ipv4 answers`() {
+        // DNS response for "example.com" with compressed answer pointer 0xC00C -> 93.184.216.34
+        val dnsResp = byteArrayOf(
+            0x12, 0x34, // ID
+            0x81.toByte(), 0x80.toByte(), // Flags: response
+            0x00, 0x01, // QDCOUNT = 1
+            0x00, 0x01, // ANCOUNT = 1
+            0x00, 0x00, 0x00, 0x00,
+            // QNAME: 7 example 3 com 0
+            7, 'e'.code.toByte(), 'x'.code.toByte(), 'a'.code.toByte(), 'm'.code.toByte(),
+            'p'.code.toByte(), 'l'.code.toByte(), 'e'.code.toByte(),
+            3, 'c'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte(),
+            0,
+            0x00, 0x01, // QTYPE A
+            0x00, 0x01, // QCLASS IN
+            // Answer: pointer to offset 12 (0xC00C)
+            0xC0.toByte(), 0x0C,
+            0x00, 0x01, // TYPE A
+            0x00, 0x01, // CLASS IN
+            0x00, 0x00, 0x00, 0x3C, // TTL
+            0x00, 0x04, // RDLENGTH = 4
+            93.toByte(), 184.toByte(), 216.toByte(), 34.toByte()
+        )
+
+        assertEquals("example.com", DnsPacketParser.extractQueryDomain(dnsResp))
+        val parsed = DnsPacketParser.extractARecordIps(dnsResp)
+        assertNotNull(parsed)
+        requireNotNull(parsed)
+        assertEquals("example.com", parsed.first)
+        assertEquals(listOf(IpPacketCodec.ipStringToInt("93.184.216.34")), parsed.second)
     }
 }

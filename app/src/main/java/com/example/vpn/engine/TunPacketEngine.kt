@@ -2,16 +2,23 @@ package com.example.vpn.engine
 
 import android.net.VpnService
 import android.os.ParcelFileDescriptor
+import com.example.model.DefaultRoutingMode
 import com.example.model.DnsForwardMode
 import com.example.model.LogLevel
 import com.example.model.ProxyServerProfile
 import com.example.model.ProxySettings
+import com.example.model.RouteOutcome
+import com.example.model.RoutingRule
+import com.example.model.RoutingRuleAction
+import com.example.proxy.DnsPacketParser
 import com.example.proxy.ProxyClientFactory
 import com.example.proxy.ProxyStream
 import com.example.proxy.ProxyTelemetryBus
 import com.example.proxy.ProxyTunnelClient
+import com.example.proxy.RoutingRuleMatcher
 import com.example.proxy.SocketProxyStream
 import com.example.vpn.packet.IpPacketCodec
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -38,13 +45,27 @@ class TunPacketEngine(
     private val vpnService: VpnService,
     private val tunFd: ParcelFileDescriptor,
     private val profile: ProxyServerProfile,
-    private val settings: ProxySettings,
-    private val selfDisallowed: Boolean = false
+    settings: ProxySettings,
+    initialRules: List<RoutingRule> = emptyList(),
+    private val selfDisallowed: Boolean = false,
+    private val onAutoRouteResolved: (suspend (pattern: String, action: RoutingRuleAction, note: String) -> Unit)? = null
 ) {
+    private enum class ProbeDecision {
+        LOCAL_DIRECT,
+        REMOTE_PROXY,
+        BOTH_FAILED_LOCAL
+    }
+
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val proxyClient: ProxyTunnelClient = ProxyClientFactory.create(profile)
     private val running = AtomicBoolean(false)
     private val ipIdGenerator = AtomicInteger(1)
+
+    @Volatile
+    private var currentSettings: ProxySettings = settings
+
+    @Volatile
+    private var currentRules: List<RoutingRule> = initialRules
 
     private val firstTcpLogged = AtomicBoolean(false)
     private val firstDnsLogged = AtomicBoolean(false)
@@ -53,6 +74,10 @@ class TunPacketEngine(
 
     private val tunWriteChannel = Channel<ByteArray>(capacity = 512)
     private val tcpSessions = ConcurrentHashMap<FlowKey, TcpFlowSession>()
+    private val ipToDomainMap = ConcurrentHashMap<Int, String>()
+    private val probeCache = ConcurrentHashMap<String, ProbeDecision>()
+    private val inflightProbes = ConcurrentHashMap<String, CompletableDeferred<ProbeDecision>>()
+    private val seenCacheEpoch = AtomicLong(ProxyTelemetryBus.probeCacheEpoch.get())
 
     private data class FlowKey(
         val srcIp: Int,
@@ -60,6 +85,33 @@ class TunPacketEngine(
         val dstIp: Int,
         val dstPort: Int
     )
+
+    fun updateRoutingConfig(newSettings: ProxySettings, newRules: List<RoutingRule>) {
+        val modeChanged = currentSettings.defaultRoutingMode != newSettings.defaultRoutingMode
+        val oldRules = currentRules
+        currentSettings = newSettings
+        currentRules = newRules
+
+        if (modeChanged) {
+            probeCache.clear()
+            return
+        }
+
+        val oldByPattern = oldRules.associateBy { it.pattern.lowercase() }
+        val newByPattern = newRules.associateBy { it.pattern.lowercase() }
+        val manualOrResetChanged =
+            oldRules.any { old ->
+                val updated = newByPattern[old.pattern.lowercase()]
+                updated == null ||
+                    !updated.enabled ||
+                    updated.action == RoutingRuleAction.AUTO ||
+                    (!updated.autoDetected && updated != old)
+            } || newRules.any { !it.autoDetected && it != oldByPattern[it.pattern.lowercase()] }
+
+        if (manualOrResetChanged) {
+            probeCache.clear()
+        }
+    }
 
     suspend fun warmUp() {
         proxyClient.connectIfNeeded { protectSocket(it) }
@@ -98,7 +150,7 @@ class TunPacketEngine(
         ProxyTelemetryBus.log(
             LogLevel.INFO,
             "ENGINE",
-            "TUN 引擎启动 -> ${profile.protocol.displayName} ${profile.endpoint}, MTU=${settings.mtu}, DNS=${settings.dnsServerIp}, 绕过局域网=${settings.bypassLan}"
+            "TUN 引擎启动 -> ${profile.protocol.displayName} ${profile.endpoint}, MTU=${currentSettings.mtu}, DNS=${currentSettings.dnsServerIp}, 默认分流=${currentSettings.defaultRoutingMode.label}"
         )
 
         val inputStream = FileInputStream(tunFd.fileDescriptor)
@@ -138,7 +190,7 @@ class TunPacketEngine(
         }
 
         engineScope.launch {
-            val buffer = ByteArray(maxOf(settings.mtu + 256, 32768))
+            val buffer = ByteArray(maxOf(currentSettings.mtu + 256, 32768))
             try {
                 while (isActive && running.get()) {
                     val length = inputStream.read(buffer)
@@ -262,13 +314,46 @@ class TunPacketEngine(
         dnsPayload: ByteArray
     ) {
         val targetDnsIp = IpPacketCodec.ipIntToString(dstIp)
+        val queryDomain = DnsPacketParser.extractQueryDomain(dnsPayload)
+        val activeSettings = currentSettings
+        val activeRules = currentRules
+
+        val domainRuleDecision = if (queryDomain != null) {
+            RoutingRuleMatcher.evaluate(
+                domain = queryDomain,
+                ipInt = null,
+                rules = activeRules,
+                defaultMode = activeSettings.defaultRoutingMode,
+                legacyBypassLan = activeSettings.bypassLan
+            )
+        } else {
+            null
+        }
+
         try {
-            val responseBytes = if (settings.dnsForwardMode == DnsForwardMode.PROXY_TCP) {
-                queryDnsOverProxyTcp(targetDnsIp, dnsPayload)
-            } else {
-                queryDnsDirectUdp(targetDnsIp, dnsPayload)
+            val responseBytes = when {
+                domainRuleDecision == RoutingRuleAction.DIRECT -> {
+                    runCatching { queryDnsDirectUdp(targetDnsIp, dnsPayload) }.getOrNull()
+                        ?: if (activeSettings.dnsForwardMode == DnsForwardMode.PROXY_TCP) {
+                            queryDnsOverProxyTcp(targetDnsIp, dnsPayload)
+                        } else null
+                }
+                domainRuleDecision == RoutingRuleAction.PROXY -> {
+                    queryDnsOverProxyTcp(targetDnsIp, dnsPayload)
+                }
+                activeSettings.dnsForwardMode == DnsForwardMode.PROXY_TCP -> {
+                    runCatching { queryDnsOverProxyTcp(targetDnsIp, dnsPayload) }.getOrNull()
+                        ?: queryDnsDirectUdp(targetDnsIp, dnsPayload)
+                }
+                else -> {
+                    runCatching { queryDnsDirectUdp(targetDnsIp, dnsPayload) }.getOrNull()
+                        ?: queryDnsOverProxyTcp(targetDnsIp, dnsPayload)
+                }
             }
             if (responseBytes != null && responseBytes.isNotEmpty()) {
+                DnsPacketParser.extractARecordIps(responseBytes)?.let { (domain, ips) ->
+                    recordDnsMapping(domain, ips)
+                }
                 ProxyTelemetryBus.addBytesDown(responseBytes.size.toLong())
                 val responsePacket = IpPacketCodec.buildUdpPacket(
                     srcIp = dstIp,
@@ -281,7 +366,7 @@ class TunPacketEngine(
                 sendToTun(responsePacket)
             }
         } catch (t: Throwable) {
-            val hint = if (settings.dnsForwardMode == DnsForwardMode.PROXY_TCP &&
+            val hint = if (activeSettings.dnsForwardMode == DnsForwardMode.PROXY_TCP &&
                 (targetDnsIp == "8.8.8.8" || targetDnsIp == "1.1.1.1")
             ) {
                 "（若服务端在中国大陆，请在设置中改用 223.5.5.5 或直连保护 DNS）"
@@ -291,8 +376,202 @@ class TunPacketEngine(
             ProxyTelemetryBus.log(
                 LogLevel.WARN,
                 "DNS",
-                "DNS 查询失败 ($targetDnsIp): ${t.message}$hint"
+                "DNS 查询失败 ($targetDnsIp${queryDomain?.let { " / $it" } ?: ""}): ${t.message}$hint"
             )
+        }
+    }
+
+    private fun recordDnsMapping(domain: String, ips: List<Int>) {
+        if (ipToDomainMap.size > 4096) {
+            ipToDomainMap.clear()
+        }
+        val normalized = domain.trim().lowercase().trimEnd('.')
+        if (normalized.isEmpty()) return
+        for (ip in ips) {
+            ipToDomainMap[ip] = normalized
+        }
+    }
+
+    private fun connectLocalSocket(host: String, port: Int, timeoutMs: Int): SocketProxyStream {
+        val socket = Socket()
+        return try {
+            if (!protectSocket(socket)) {
+                throw IllegalStateException("protect() failed for local direct socket")
+            }
+            socket.tcpNoDelay = true
+            socket.connect(InetSocketAddress(host, port), timeoutMs)
+            SocketProxyStream(socket)
+        } catch (t: Throwable) {
+            runCatching { socket.close() }
+            throw t
+        }
+    }
+
+    private suspend fun openRoutedTcpStream(
+        dstIp: Int,
+        dstHost: String,
+        dstPort: Int
+    ): Pair<ProxyStream, RouteOutcome> {
+        val domain = ipToDomainMap[dstIp]
+        val targetLabel = domain ?: dstHost
+        val activeSettings = currentSettings
+        val activeRules = currentRules
+
+        val decision = RoutingRuleMatcher.evaluate(
+            domain = domain,
+            ipInt = dstIp,
+            rules = activeRules,
+            defaultMode = activeSettings.defaultRoutingMode,
+            legacyBypassLan = activeSettings.bypassLan,
+            port = dstPort
+        )
+
+        return when (decision) {
+            RoutingRuleAction.DIRECT -> {
+                val stream = connectLocalSocket(dstHost, dstPort, LOCAL_CONNECT_TIMEOUT_MS)
+                ProxyTelemetryBus.recordRouteEvent(targetLabel, dstHost, dstPort, RouteOutcome.RULE_DIRECT)
+                stream to RouteOutcome.RULE_DIRECT
+            }
+            RoutingRuleAction.PROXY -> {
+                val stream = proxyClient.openStream(
+                    targetHost = dstHost,
+                    targetPort = dstPort,
+                    socketProtector = { protectSocket(it) }
+                )
+                ProxyTelemetryBus.recordRouteEvent(targetLabel, dstHost, dstPort, RouteOutcome.RULE_PROXY)
+                stream to RouteOutcome.RULE_PROXY
+            }
+            RoutingRuleAction.AUTO -> {
+                openWithAutoProbe(targetLabel, dstHost, dstPort)
+            }
+        }
+    }
+
+    private suspend fun openWithAutoProbe(
+        targetLabel: String,
+        dstHost: String,
+        dstPort: Int
+    ): Pair<ProxyStream, RouteOutcome> {
+        val latestEpoch = ProxyTelemetryBus.probeCacheEpoch.get()
+        if (seenCacheEpoch.getAndSet(latestEpoch) != latestEpoch) {
+            probeCache.clear()
+        }
+
+        val cacheKey = "$targetLabel:$dstPort"
+        val existingCached = probeCache[cacheKey]
+        if (existingCached != null) {
+            return openUsingCachedDecision(existingCached, targetLabel, dstHost, dstPort)
+        }
+
+        val existingInflight = inflightProbes[cacheKey]
+        if (existingInflight != null) {
+            val decided = existingInflight.await()
+            return openUsingCachedDecision(decided, targetLabel, dstHost, dstPort)
+        }
+
+        val myDeferred = CompletableDeferred<ProbeDecision>()
+        val racer = inflightProbes.putIfAbsent(cacheKey, myDeferred)
+        if (racer != null) {
+            val decided = racer.await()
+            return openUsingCachedDecision(decided, targetLabel, dstHost, dstPort)
+        }
+
+        try {
+            // Step 1: First-time connection tests local network reachability
+            val localAttempt = runCatching {
+                connectLocalSocket(dstHost, dstPort, LOCAL_PROBE_TIMEOUT_MS)
+            }
+            val localStream = localAttempt.getOrNull()
+            if (localStream != null) {
+                probeCache[cacheKey] = ProbeDecision.LOCAL_DIRECT
+                myDeferred.complete(ProbeDecision.LOCAL_DIRECT)
+                ProxyTelemetryBus.recordRouteEvent(targetLabel, dstHost, dstPort, RouteOutcome.AUTO_LOCAL)
+                ProxyTelemetryBus.log(
+                    LogLevel.PROTOCOL,
+                    "分流探测",
+                    "首次连接 $targetLabel:$dstPort -> 本地网络可达，自动添加本地直连规则"
+                )
+                persistAutoRule(cacheKey, RoutingRuleAction.DIRECT, "首次探测: 本地可达，直连")
+                return localStream to RouteOutcome.AUTO_LOCAL
+            }
+
+            // Step 2: Local unreachable -> try remote proxy server
+            val remoteAttempt = runCatching {
+                proxyClient.openStream(
+                    targetHost = dstHost,
+                    targetPort = dstPort,
+                    socketProtector = { protectSocket(it) }
+                )
+            }
+            val remoteStream = remoteAttempt.getOrNull()
+            if (remoteStream != null) {
+                probeCache[cacheKey] = ProbeDecision.REMOTE_PROXY
+                myDeferred.complete(ProbeDecision.REMOTE_PROXY)
+                ProxyTelemetryBus.recordRouteEvent(targetLabel, dstHost, dstPort, RouteOutcome.AUTO_PROXY)
+                ProxyTelemetryBus.log(
+                    LogLevel.PROTOCOL,
+                    "分流探测",
+                    "首次连接 $targetLabel:$dstPort -> 本地不可达，自动添加服务端转发规则"
+                )
+                persistAutoRule(cacheKey, RoutingRuleAction.PROXY, "首次探测: 本地不可达，服务端转发")
+                return remoteStream to RouteOutcome.AUTO_PROXY
+            }
+
+            // Step 3: Both unreachable -> default to local network
+            probeCache[cacheKey] = ProbeDecision.BOTH_FAILED_LOCAL
+            myDeferred.complete(ProbeDecision.BOTH_FAILED_LOCAL)
+            ProxyTelemetryBus.recordRouteEvent(targetLabel, dstHost, dstPort, RouteOutcome.AUTO_FALLBACK_LOCAL)
+            ProxyTelemetryBus.log(
+                LogLevel.WARN,
+                "分流探测",
+                "首次连接 $targetLabel:$dstPort -> 本地与服务端均不可达，默认回落本地网络"
+            )
+            persistAutoRule(cacheKey, RoutingRuleAction.DIRECT, "首次探测: 均不可达，默认本地")
+            val err = localAttempt.exceptionOrNull() ?: remoteAttempt.exceptionOrNull()
+            throw IllegalStateException("本地与服务端均不可达 ($targetLabel:$dstPort): ${err?.message}")
+        } catch (t: Throwable) {
+            if (!myDeferred.isCompleted) {
+                myDeferred.complete(ProbeDecision.BOTH_FAILED_LOCAL)
+            }
+            throw t
+        } finally {
+            inflightProbes.remove(cacheKey, myDeferred)
+        }
+    }
+
+    private fun persistAutoRule(pattern: String, action: RoutingRuleAction, note: String) {
+        val callback = onAutoRouteResolved ?: return
+        engineScope.launch {
+            runCatching { callback(pattern, action, note) }
+        }
+    }
+
+    private suspend fun openUsingCachedDecision(
+        decision: ProbeDecision,
+        targetLabel: String,
+        dstHost: String,
+        dstPort: Int
+    ): Pair<ProxyStream, RouteOutcome> {
+        return when (decision) {
+            ProbeDecision.LOCAL_DIRECT -> {
+                val stream = connectLocalSocket(dstHost, dstPort, LOCAL_CONNECT_TIMEOUT_MS)
+                ProxyTelemetryBus.recordRouteEvent(targetLabel, dstHost, dstPort, RouteOutcome.AUTO_LOCAL)
+                stream to RouteOutcome.AUTO_LOCAL
+            }
+            ProbeDecision.REMOTE_PROXY -> {
+                val stream = proxyClient.openStream(
+                    targetHost = dstHost,
+                    targetPort = dstPort,
+                    socketProtector = { protectSocket(it) }
+                )
+                ProxyTelemetryBus.recordRouteEvent(targetLabel, dstHost, dstPort, RouteOutcome.AUTO_PROXY)
+                stream to RouteOutcome.AUTO_PROXY
+            }
+            ProbeDecision.BOTH_FAILED_LOCAL -> {
+                val stream = connectLocalSocket(dstHost, dstPort, LOCAL_PROBE_TIMEOUT_MS)
+                ProxyTelemetryBus.recordRouteEvent(targetLabel, dstHost, dstPort, RouteOutcome.AUTO_FALLBACK_LOCAL)
+                stream to RouteOutcome.AUTO_FALLBACK_LOCAL
+            }
         }
     }
 
@@ -382,31 +661,19 @@ class TunPacketEngine(
         private var upstreamStream: ProxyStream? = null
         private var sessionJob: Job? = null
 
-        private val maxSegmentPayload = (settings.mtu - 40).coerceIn(512, 1380)
+        private val maxSegmentPayload = (currentSettings.mtu - 40).coerceIn(512, 1380)
 
         fun start() {
             ProxyTelemetryBus.onTcpSessionOpened()
             val dstHost = IpPacketCodec.ipIntToString(key.dstIp)
-            val useDirectLan = settings.bypassLan && IpPacketCodec.isPrivateOrReservedIp(key.dstIp)
 
             sessionJob = engineScope.launch {
                 try {
-                    val stream: ProxyStream = if (useDirectLan) {
-                        Socket().let { s ->
-                            if (!protectSocket(s)) {
-                                throw IllegalStateException("protect() failed for direct LAN socket")
-                            }
-                            s.tcpNoDelay = true
-                            s.connect(InetSocketAddress(dstHost, key.dstPort), 5000)
-                            SocketProxyStream(s)
-                        }
-                    } else {
-                        proxyClient.openStream(
-                            targetHost = dstHost,
-                            targetPort = key.dstPort,
-                            socketProtector = { protectSocket(it) }
-                        )
-                    }
+                    val (stream, outcome) = openRoutedTcpStream(
+                        dstIp = key.dstIp,
+                        dstHost = dstHost,
+                        dstPort = key.dstPort
+                    )
 
                     if (isClosed.get()) {
                         runCatching { stream.close() }
@@ -429,10 +696,11 @@ class TunPacketEngine(
                     )
                     sendToTun(synAck)
 
+                    val targetLabel = ipToDomainMap[key.dstIp]?.let { "$it ($dstHost)" } ?: dstHost
                     ProxyTelemetryBus.log(
                         LogLevel.PROTOCOL,
-                        if (useDirectLan) "LAN" else profile.protocol.displayName,
-                        "隧道建连 -> $dstHost:${key.dstPort}"
+                        outcome.label,
+                        "建立连接 -> $targetLabel:${key.dstPort}"
                     )
 
                     val writerJob = launch {
@@ -567,6 +835,8 @@ class TunPacketEngine(
 
     companion object {
         private const val SESSION_IDLE_TIMEOUT_MS = 90_000L
+        private const val LOCAL_PROBE_TIMEOUT_MS = 2_200
+        private const val LOCAL_CONNECT_TIMEOUT_MS = 5_000
         private val TUN_LOCAL_IP_INT = IpPacketCodec.ipStringToInt("10.0.0.2")
     }
 }

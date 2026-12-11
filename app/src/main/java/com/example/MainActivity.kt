@@ -18,6 +18,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.AltRoute
+import androidx.compose.material.icons.automirrored.rounded.AltRoute
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Terminal
@@ -62,12 +64,14 @@ import com.example.ui.ProxyViewModel
 import com.example.ui.VpnUiEvent
 import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.LogsAndSettingsScreen
+import com.example.ui.screens.RoutingScreen
 import com.example.ui.screens.ServerEditorDialog
 import com.example.ui.screens.ServersScreen
 import com.example.ui.theme.NetRelayTheme
 
 private const val ROUTE_DASHBOARD = "dashboard"
 private const val ROUTE_SERVERS = "servers"
+private const val ROUTE_ROUTING = "routing"
 private const val ROUTE_LOGS_SETTINGS = "logs_settings"
 
 private data class NavDestination(
@@ -92,6 +96,13 @@ private val TopDestinations = listOf(
         selectedIcon = Icons.Rounded.Dns,
         unselectedIcon = Icons.Outlined.Dns,
         testTag = "nav_servers"
+    ),
+    NavDestination(
+        route = ROUTE_ROUTING,
+        labelRes = R.string.nav_routing,
+        selectedIcon = Icons.AutoMirrored.Rounded.AltRoute,
+        unselectedIcon = Icons.AutoMirrored.Outlined.AltRoute,
+        testTag = "nav_routing"
     ),
     NavDestination(
         route = ROUTE_LOGS_SETTINGS,
@@ -258,6 +269,7 @@ fun NetRelayApp(viewModel: ProxyViewModel = viewModel()) {
                                     showServerEditor = true
                                 },
                                 onOpenServers = { navigateTo(ROUTE_SERVERS) },
+                                onOpenRouting = { navigateTo(ROUTE_ROUTING) },
                                 onOpenLogs = { navigateTo(ROUTE_LOGS_SETTINGS) }
                             )
                         }
@@ -277,6 +289,20 @@ fun NetRelayApp(viewModel: ProxyViewModel = viewModel()) {
                                 },
                                 onDeleteServer = viewModel::deleteServer,
                                 onTestServer = viewModel::testServerHandshake
+                            )
+                        }
+
+                        composable(ROUTE_ROUTING) {
+                            RoutingScreen(
+                                state = state,
+                                isWideLayout = isTabletOrWide,
+                                onDefaultModeChanged = viewModel::setDefaultRoutingMode,
+                                onSaveRule = viewModel::saveRoutingRule,
+                                onDeleteRule = viewModel::deleteRoutingRule,
+                                onToggleRuleEnabled = viewModel::toggleRoutingRuleEnabled,
+                                onQuickSetTargetRoute = viewModel::quickSetTargetRoute,
+                                onClearProbeCache = viewModel::clearProbeCache,
+                                onClearAutoRules = viewModel::clearAutoDetectedRules
                             )
                         }
 

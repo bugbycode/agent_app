@@ -4,6 +4,8 @@ import com.example.model.ConnectionStatus
 import com.example.model.LogLevel
 import com.example.model.ProxyLogEntry
 import com.example.model.ProxyProtocol
+import com.example.model.RouteOutcome
+import com.example.model.RouteTraceRecord
 import com.example.model.TrafficSnapshot
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -14,12 +16,18 @@ import java.util.concurrent.atomic.AtomicLong
 
 object ProxyTelemetryBus {
     private const val MAX_LOG_ENTRIES = 250
+    private const val MAX_ROUTE_RECORDS = 120
 
     private val _traffic = MutableStateFlow(TrafficSnapshot())
     val traffic: StateFlow<TrafficSnapshot> = _traffic.asStateFlow()
 
     private val _logs = MutableStateFlow<List<ProxyLogEntry>>(emptyList())
     val logs: StateFlow<List<ProxyLogEntry>> = _logs.asStateFlow()
+
+    private val _routeRecords = MutableStateFlow<List<RouteTraceRecord>>(emptyList())
+    val routeRecords: StateFlow<List<RouteTraceRecord>> = _routeRecords.asStateFlow()
+
+    val probeCacheEpoch = AtomicLong(0L)
 
     private val logSeq = AtomicLong(0L)
     private val bytesUpTotal = AtomicLong(0L)
@@ -139,6 +147,57 @@ object ProxyTelemetryBus {
                 updated
             }
         }
+    }
+
+    fun recordRouteEvent(
+        target: String,
+        resolvedIp: String,
+        port: Int,
+        outcome: RouteOutcome
+    ) {
+        val now = System.currentTimeMillis()
+        val keyTarget = target.trim().lowercase()
+        _routeRecords.update { current ->
+            val existingIdx = current.indexOfFirst {
+                it.target == keyTarget && it.port == port
+            }
+            val updatedList = if (existingIdx >= 0) {
+                val old = current[existingIdx]
+                val updated = old.copy(
+                    resolvedIp = resolvedIp,
+                    outcome = outcome,
+                    hitCount = old.hitCount + 1,
+                    updatedAtMillis = now
+                )
+                buildList {
+                    add(updated)
+                    current.forEachIndexed { idx, item ->
+                        if (idx != existingIdx) add(item)
+                    }
+                }
+            } else {
+                listOf(
+                    RouteTraceRecord(
+                        target = keyTarget,
+                        resolvedIp = resolvedIp,
+                        port = port,
+                        outcome = outcome,
+                        hitCount = 1,
+                        updatedAtMillis = now
+                    )
+                ) + current
+            }
+            if (updatedList.size > MAX_ROUTE_RECORDS) {
+                updatedList.take(MAX_ROUTE_RECORDS)
+            } else {
+                updatedList
+            }
+        }
+    }
+
+    fun clearProbeCache() {
+        probeCacheEpoch.incrementAndGet()
+        _routeRecords.value = emptyList()
     }
 
     fun clearLogs() {

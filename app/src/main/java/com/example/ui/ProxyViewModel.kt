@@ -8,15 +8,20 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.ProxyConfigRepository
 import com.example.model.ConnectionStatus
+import com.example.model.DefaultRoutingMode
 import com.example.model.DnsForwardMode
 import com.example.model.LogLevel
 import com.example.model.ProxyLogEntry
 import com.example.model.ProxyProtocol
 import com.example.model.ProxyServerProfile
 import com.example.model.ProxySettings
+import com.example.model.RouteTraceRecord
+import com.example.model.RoutingRule
+import com.example.model.RoutingRuleAction
 import com.example.model.TrafficSnapshot
 import com.example.proxy.ProxyClientFactory
 import com.example.proxy.ProxyTelemetryBus
+import com.example.proxy.RoutingRuleMatcher
 import com.example.vpn.ProxyVpnService
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -34,6 +39,8 @@ data class ProxyUiState(
     val servers: List<ProxyServerProfile> = emptyList(),
     val activeServerId: String? = null,
     val settings: ProxySettings = ProxySettings(),
+    val routingRules: List<RoutingRule> = emptyList(),
+    val routeRecords: List<RouteTraceRecord> = emptyList(),
     val traffic: TrafficSnapshot = TrafficSnapshot(),
     val logs: List<ProxyLogEntry> = emptyList(),
     val testingServerIds: Set<String> = emptySet(),
@@ -64,6 +71,8 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
         repository.serversFlow,
         repository.activeServerIdFlow,
         repository.settingsFlow,
+        repository.routingRulesFlow,
+        ProxyTelemetryBus.routeRecords,
         ProxyTelemetryBus.traffic,
         ProxyTelemetryBus.logs,
         testingIds,
@@ -75,11 +84,13 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
             servers = values[0] as List<ProxyServerProfile>,
             activeServerId = values[1] as String?,
             settings = values[2] as ProxySettings,
-            traffic = values[3] as TrafficSnapshot,
-            logs = values[4] as List<ProxyLogEntry>,
-            testingServerIds = values[5] as Set<String>,
-            testFeedback = values[6] as String?,
-            hasAttemptedAutoConnect = values[7] as Boolean
+            routingRules = values[3] as List<RoutingRule>,
+            routeRecords = values[4] as List<RouteTraceRecord>,
+            traffic = values[5] as TrafficSnapshot,
+            logs = values[6] as List<ProxyLogEntry>,
+            testingServerIds = values[7] as Set<String>,
+            testFeedback = values[8] as String?,
+            hasAttemptedAutoConnect = values[9] as Boolean
         )
     }.stateIn(
         scope = viewModelScope,
@@ -265,6 +276,86 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
     fun setMtu(mtu: Int) {
         viewModelScope.launch {
             repository.updateSettings { it.copy(mtu = mtu.coerceIn(1280, 1500)) }
+        }
+    }
+
+    fun setDefaultRoutingMode(mode: DefaultRoutingMode) {
+        viewModelScope.launch {
+            repository.updateSettings { it.copy(defaultRoutingMode = mode) }
+            ProxyTelemetryBus.log(LogLevel.INFO, "分流", "默认分流策略切换为: ${mode.label}")
+        }
+    }
+
+    fun saveRoutingRule(rule: RoutingRule) {
+        viewModelScope.launch {
+            val cleanPattern = RoutingRuleMatcher.normalizePattern(rule.pattern)
+            val isAuto = rule.action == RoutingRuleAction.AUTO && rule.autoDetected
+            val normalized = rule.copy(
+                pattern = cleanPattern,
+                autoDetected = isAuto,
+                updatedAtMillis = System.currentTimeMillis()
+            )
+            repository.saveRoutingRule(normalized)
+            ProxyTelemetryBus.log(
+                LogLevel.INFO,
+                "分流",
+                "已保存分流规则: $cleanPattern -> ${normalized.action.shortLabel}"
+            )
+        }
+    }
+
+    fun quickSetTargetRoute(target: String, action: RoutingRuleAction) {
+        val clean = RoutingRuleMatcher.normalizePattern(target)
+        if (clean.isBlank()) return
+        val existing = uiState.value.routingRules.firstOrNull {
+            it.pattern.equals(clean, ignoreCase = true)
+        }
+        val rule = existing?.copy(
+            action = action,
+            enabled = true,
+            autoDetected = action == RoutingRuleAction.AUTO,
+            note = if (action == RoutingRuleAction.AUTO) "待重新探测本地可达性" else "手动强制: ${action.shortLabel}",
+            updatedAtMillis = System.currentTimeMillis()
+        ) ?: RoutingRule(
+            id = "",
+            pattern = clean,
+            action = action,
+            enabled = true,
+            note = "手动强制: ${action.shortLabel}",
+            autoDetected = false,
+            updatedAtMillis = System.currentTimeMillis()
+        )
+        saveRoutingRule(rule)
+        _events.tryEmit(VpnUiEvent.ShowMessage("已将 $clean 设为「${action.shortLabel}」"))
+    }
+
+    fun deleteRoutingRule(ruleId: String) {
+        viewModelScope.launch {
+            repository.deleteRoutingRule(ruleId)
+        }
+    }
+
+    fun toggleRoutingRuleEnabled(ruleId: String, enabled: Boolean) {
+        viewModelScope.launch {
+            repository.toggleRoutingRuleEnabled(ruleId, enabled)
+        }
+    }
+
+    fun clearProbeCache() {
+        viewModelScope.launch {
+            ProxyTelemetryBus.clearProbeCache()
+            repository.resetAutoDetectedRulesToAuto()
+            ProxyTelemetryBus.log(LogLevel.INFO, "分流", "已重置探测缓存与自动规则，后续访问将重新探测本地可达性")
+            _events.tryEmit(VpnUiEvent.ShowMessage("已重置自动探测，下次访问将重新判断本地/远程"))
+        }
+    }
+
+    fun clearAutoDetectedRules() {
+        viewModelScope.launch {
+            ProxyTelemetryBus.clearProbeCache()
+            repository.clearAutoDetectedRules()
+            ProxyTelemetryBus.log(LogLevel.INFO, "分流", "已清空自动记录的站点端口规则（保留手动规则）")
+            _events.tryEmit(VpnUiEvent.ShowMessage("已清空自动记录的站点规则"))
         }
     }
 

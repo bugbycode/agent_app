@@ -1,0 +1,306 @@
+package com.example.proxy
+
+import com.example.model.DefaultRoutingMode
+import com.example.model.RoutingRule
+import com.example.model.RoutingRuleAction
+import com.example.vpn.packet.IpPacketCodec
+
+enum class RuleTargetType(val label: String) {
+    IP("IP"),
+    CIDR("网段"),
+    WILDCARD_DOMAIN("泛域名"),
+    EXACT_DOMAIN("域名")
+}
+
+object RoutingRuleMatcher {
+
+    fun normalizePattern(raw: String): String {
+        var cleaned = raw.trim().lowercase()
+        val hadScheme = cleaned.startsWith("http://") || cleaned.startsWith("https://")
+        if (cleaned.startsWith("http://")) cleaned = cleaned.removePrefix("http://")
+        if (cleaned.startsWith("https://")) cleaned = cleaned.removePrefix("https://")
+        if (hadScheme) {
+            cleaned = cleaned.substringBefore('/').substringBefore('?')
+        } else if (cleaned.contains('/')) {
+            val afterSlash = cleaned.substringAfter('/')
+            val cidrPart = afterSlash.substringBefore(':')
+            val isNumericCidr = cidrPart.isNotEmpty() && cidrPart.all { it.isDigit() }
+            if (!isNumericCidr) {
+                cleaned = cleaned.substringBefore('/').substringBefore('?')
+            } else {
+                cleaned = cleaned.substringBefore('?')
+            }
+        } else {
+            cleaned = cleaned.substringBefore('?')
+        }
+
+        if (cleaned.startsWith('[')) {
+            val closeBracket = cleaned.indexOf(']')
+            if (closeBracket > 1) {
+                val hostOnly = cleaned.substring(1, closeBracket)
+                val suffix = cleaned.substring(closeBracket + 1)
+                cleaned = if (suffix.startsWith(':')) "$hostOnly$suffix" else hostOnly
+            }
+        }
+
+        val colonIdx = cleaned.lastIndexOf(':')
+        if (colonIdx > 0) {
+            val hostPart = cleaned.substring(0, colonIdx).trimEnd('.')
+            val portPart = cleaned.substring(colonIdx + 1)
+            return if (portPart.isEmpty()) hostPart else "$hostPart:$portPart"
+        }
+        return cleaned.trimEnd('.')
+    }
+
+    private fun splitTargetAndPort(normalized: String): Pair<String, String?> {
+        val colonIdx = normalized.lastIndexOf(':')
+        if (colonIdx <= 0) return normalized to null
+        return normalized.substring(0, colonIdx) to normalized.substring(colonIdx + 1)
+    }
+
+    fun validatePattern(raw: String): String? {
+        val normalized = normalizePattern(raw)
+        if (normalized.isEmpty()) return "请输入域名、站点:端口、IP 或 CIDR 网段"
+        if (normalized.any { it.isWhitespace() }) return "规则中不能包含空格"
+
+        val (target, portStr) = splitTargetAndPort(normalized)
+        if (portStr != null) {
+            val portNum = portStr.toIntOrNull()
+                ?: return "端口必须是 1-65535 之间的数字（例如 example.com:443）"
+            if (portNum !in 1..65535) {
+                return "端口范围必须在 1-65535 之间"
+            }
+        }
+        if (target.isEmpty()) return "请输入有效的域名或 IP 地址"
+
+        if (target.contains('/')) {
+            val parts = target.split('/')
+            if (parts.size != 2) return "CIDR 网段格式错误，例如 192.168.1.0/24"
+            if (parseIpv4OrNull(parts[0]) == null) return "CIDR IPv4 地址无效"
+            val prefix = parts[1].toIntOrNull() ?: return "CIDR 前缀长度必须是 0-32 的数字"
+            if (prefix !in 0..32) return "CIDR 前缀长度必须在 0-32 之间"
+            return null
+        }
+
+        if (parseIpv4OrNull(target) != null) return null
+
+        val domainBody = when {
+            target.startsWith("*.") -> target.removePrefix("*.")
+            target.startsWith(".") -> target.removePrefix(".")
+            else -> target
+        }
+        if (domainBody.isEmpty() || domainBody.contains('*')) {
+            return "泛域名仅支持 *.example.com 格式"
+        }
+        if (!domainBody.contains('.')) {
+            return "请输入完整域名（如 example.com:443）或 IPv4 地址"
+        }
+        val validChars = domainBody.all { it in 'a'..'z' || it in '0'..'9' || it == '-' || it == '.' }
+        if (!validChars || domainBody.startsWith('-') || domainBody.endsWith('-')) {
+            return "域名格式不正确"
+        }
+        return null
+    }
+
+    fun classifyPattern(raw: String): RuleTargetType {
+        val (target, _) = splitTargetAndPort(normalizePattern(raw))
+        return when {
+            target.contains('/') -> RuleTargetType.CIDR
+            parseIpv4OrNull(target) != null -> RuleTargetType.IP
+            target.startsWith("*.") || target.startsWith(".") -> RuleTargetType.WILDCARD_DOMAIN
+            else -> RuleTargetType.EXACT_DOMAIN
+        }
+    }
+
+    fun matches(rawPattern: String, domain: String?, ipInt: Int?, port: Int? = null): Boolean {
+        val (target, portStr) = splitTargetAndPort(normalizePattern(rawPattern))
+        if (target.isEmpty()) return false
+
+        if (portStr != null) {
+            val rulePort = portStr.toIntOrNull() ?: return false
+            if (port == null || port != rulePort) return false
+        }
+
+        if (target.contains('/')) {
+            val targetIp = ipInt ?: return false
+            val parts = target.split('/')
+            if (parts.size != 2) return false
+            val networkIp = parseIpv4OrNull(parts[0]) ?: return false
+            val prefix = parts[1].toIntOrNull() ?: return false
+            if (prefix !in 0..32) return false
+            if (prefix == 0) return true
+            val mask = (-1 shl (32 - prefix))
+            return (targetIp and mask) == (networkIp and mask)
+        }
+
+        val exactIp = parseIpv4OrNull(target)
+        if (exactIp != null) {
+            return ipInt != null && ipInt == exactIp
+        }
+
+        val cleanDomain = domain?.trim()?.lowercase()?.trimEnd('.') ?: return false
+        if (cleanDomain.isEmpty()) return false
+
+        return if (target.startsWith("*.")) {
+            val suffix = target.removePrefix("*.")
+            cleanDomain == suffix || cleanDomain.endsWith(".$suffix")
+        } else if (target.startsWith(".")) {
+            val suffix = target.removePrefix(".")
+            cleanDomain == suffix || cleanDomain.endsWith(".$suffix")
+        } else {
+            cleanDomain == target
+        }
+    }
+
+    fun evaluate(
+        domain: String?,
+        ipInt: Int?,
+        rules: List<RoutingRule>,
+        defaultMode: DefaultRoutingMode,
+        legacyBypassLan: Boolean,
+        port: Int? = null
+    ): RoutingRuleAction {
+        var bestRule: RoutingRule? = null
+        var bestScore = -1
+
+        for (rule in rules) {
+            if (!rule.enabled) continue
+            if (matches(rule.pattern, domain, ipInt, port)) {
+                val score = ruleSpecificityScore(rule)
+                if (score > bestScore) {
+                    bestScore = score
+                    bestRule = rule
+                }
+            }
+        }
+
+        if (bestRule != null) {
+            return bestRule.action
+        }
+
+        return when (defaultMode) {
+            DefaultRoutingMode.AUTO_PROBE_LOCAL_FIRST -> RoutingRuleAction.AUTO
+            DefaultRoutingMode.PROXY_ALL -> {
+                if (legacyBypassLan && ipInt != null && IpPacketCodec.isPrivateOrReservedIp(ipInt)) {
+                    RoutingRuleAction.DIRECT
+                } else {
+                    RoutingRuleAction.PROXY
+                }
+            }
+            DefaultRoutingMode.DIRECT_ALL -> RoutingRuleAction.DIRECT
+        }
+    }
+
+    private fun ruleSpecificityScore(rule: RoutingRule): Int {
+        val (target, portStr) = splitTargetAndPort(normalizePattern(rule.pattern))
+        val manualBoost = if (rule.autoDetected) 0 else 100
+        val portBoost = if (portStr != null) 20 else 0
+        val targetRank = when {
+            target.contains('/') -> 1
+            target.startsWith("*.") || target.startsWith(".") -> 2
+            parseIpv4OrNull(target) != null -> 3
+            else -> 4
+        }
+        return manualBoost + portBoost + targetRank
+    }
+
+    private fun parseIpv4OrNull(host: String): Int? {
+        val parts = host.split('.')
+        if (parts.size != 4) return null
+        var acc = 0
+        for (part in parts) {
+            val v = part.toIntOrNull() ?: return null
+            if (v !in 0..255) return null
+            acc = (acc shl 8) or v
+        }
+        return acc
+    }
+}
+
+object DnsPacketParser {
+
+    fun extractQueryDomain(dnsPayload: ByteArray): String? {
+        if (dnsPayload.size < 13) return null
+        val qdCount = ((dnsPayload[4].toInt() and 0xFF) shl 8) or (dnsPayload[5].toInt() and 0xFF)
+        if (qdCount <= 0) return null
+        val parsed = readDnsName(dnsPayload, 12) ?: return null
+        return parsed.first.lowercase().ifBlank { null }
+    }
+
+    fun extractARecordIps(dnsPayload: ByteArray): Pair<String, List<Int>>? {
+        if (dnsPayload.size < 12) return null
+        val qdCount = ((dnsPayload[4].toInt() and 0xFF) shl 8) or (dnsPayload[5].toInt() and 0xFF)
+        val anCount = ((dnsPayload[6].toInt() and 0xFF) shl 8) or (dnsPayload[7].toInt() and 0xFF)
+        if (qdCount <= 0 || anCount <= 0) return null
+
+        var offset = 12
+        var firstQueryDomain: String? = null
+        for (q in 0 until qdCount) {
+            val nameRes = readDnsName(dnsPayload, offset) ?: return null
+            if (q == 0) {
+                firstQueryDomain = nameRes.first.lowercase()
+            }
+            offset = nameRes.second + 4 // QTYPE (2B) + QCLASS (2B)
+            if (offset > dnsPayload.size) return null
+        }
+
+        val domain = firstQueryDomain?.takeIf { it.isNotBlank() } ?: return null
+        val ips = mutableListOf<Int>()
+
+        for (a in 0 until anCount) {
+            if (offset >= dnsPayload.size) break
+            val nameRes = readDnsName(dnsPayload, offset) ?: break
+            offset = nameRes.second
+            if (offset + 10 > dnsPayload.size) break
+
+            val type = ((dnsPayload[offset].toInt() and 0xFF) shl 8) or (dnsPayload[offset + 1].toInt() and 0xFF)
+            val clazz = ((dnsPayload[offset + 2].toInt() and 0xFF) shl 8) or (dnsPayload[offset + 3].toInt() and 0xFF)
+            val rdLength = ((dnsPayload[offset + 8].toInt() and 0xFF) shl 8) or (dnsPayload[offset + 9].toInt() and 0xFF)
+            offset += 10
+            if (offset + rdLength > dnsPayload.size) break
+
+            if (type == 1 && clazz == 1 && rdLength == 4) {
+                val ip = ((dnsPayload[offset].toInt() and 0xFF) shl 24) or
+                    ((dnsPayload[offset + 1].toInt() and 0xFF) shl 16) or
+                    ((dnsPayload[offset + 2].toInt() and 0xFF) shl 8) or
+                    (dnsPayload[offset + 3].toInt() and 0xFF)
+                ips.add(ip)
+            }
+            offset += rdLength
+        }
+
+        return if (ips.isNotEmpty()) domain to ips else null
+    }
+
+    private fun readDnsName(buf: ByteArray, startOffset: Int): Pair<String, Int>? {
+        val sb = StringBuilder()
+        var pos = startOffset
+        var nextOffsetAfterName = -1
+        var jumps = 0
+
+        while (pos < buf.size) {
+            val len = buf[pos].toInt() and 0xFF
+            if (len == 0) {
+                if (nextOffsetAfterName < 0) nextOffsetAfterName = pos + 1
+                break
+            }
+            if ((len and 0xC0) == 0xC0) {
+                if (pos + 1 >= buf.size) return null
+                if (nextOffsetAfterName < 0) nextOffsetAfterName = pos + 2
+                val pointer = ((len and 0x3F) shl 8) or (buf[pos + 1].toInt() and 0xFF)
+                if (pointer >= buf.size || ++jumps > 16) return null
+                pos = pointer
+                continue
+            }
+            pos += 1
+            if (pos + len > buf.size) return null
+            if (sb.isNotEmpty()) sb.append('.')
+            for (i in 0 until len) {
+                sb.append((buf[pos + i].toInt() and 0xFF).toChar())
+            }
+            pos += len
+        }
+        if (nextOffsetAfterName < 0) return null
+        return sb.toString() to nextOffsetAfterName
+    }
+}

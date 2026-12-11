@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.AltRoute
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowDownward
@@ -93,6 +94,7 @@ fun DashboardScreen(
     onTestActiveServer: (ProxyServerProfile) -> Unit,
     onAddOrEditServer: () -> Unit,
     onOpenServers: () -> Unit,
+    onOpenRouting: () -> Unit,
     onOpenLogs: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -129,7 +131,8 @@ fun DashboardScreen(
                     onAutoConnectChanged = onAutoConnectChanged,
                     onTestActiveServer = onTestActiveServer,
                     onAddOrEditServer = onAddOrEditServer,
-                    onOpenServers = onOpenServers
+                    onOpenServers = onOpenServers,
+                    onOpenRouting = onOpenRouting
                 )
                 RecentLogsCard(
                     logs = state.logs.takeLast(16).reversed(),
@@ -157,7 +160,8 @@ fun DashboardScreen(
                 onAutoConnectChanged = onAutoConnectChanged,
                 onTestActiveServer = onTestActiveServer,
                 onAddOrEditServer = onAddOrEditServer,
-                onOpenServers = onOpenServers
+                onOpenServers = onOpenServers,
+                onOpenRouting = onOpenRouting
             )
             RecentLogsCard(
                 logs = state.logs.takeLast(5).reversed(),
@@ -401,7 +405,8 @@ private fun ActiveServerAndAutoCard(
     onAutoConnectChanged: (Boolean) -> Unit,
     onTestActiveServer: (ProxyServerProfile) -> Unit,
     onAddOrEditServer: () -> Unit,
-    onOpenServers: () -> Unit
+    onOpenServers: () -> Unit,
+    onOpenRouting: () -> Unit
 ) {
     val active = state.activeServer
     val isTesting = active != null && state.testingServerIds.contains(active.id)
@@ -491,6 +496,21 @@ private fun ActiveServerAndAutoCard(
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("立即新增 SOCKS5 / HTTP 服务端")
                 }
+            }
+
+            OutlinedButton(
+                onClick = onOpenRouting,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("dashboard_open_routing_button")
+            ) {
+                Icon(Icons.AutoMirrored.Rounded.AltRoute, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "分流策略：${state.settings.defaultRoutingMode.label.substringBefore('（')} · ${state.routingRules.size} 条规则",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
     }

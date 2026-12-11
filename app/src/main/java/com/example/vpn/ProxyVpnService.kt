@@ -26,6 +26,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -35,6 +36,7 @@ class ProxyVpnService : VpnService() {
     private var tunInterface: ParcelFileDescriptor? = null
     private var packetEngine: TunPacketEngine? = null
     private var notificationJob: Job? = null
+    private var routingObserverJob: Job? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -102,6 +104,8 @@ class ProxyVpnService : VpnService() {
                 true
             }.getOrDefault(false)
 
+            val initialRules = repository.getRoutingRules()
+
             val fd = builder.establish()
                 ?: throw IllegalStateException("系统未能创建 TUN 接口（请确认已授予 VPN 权限）")
 
@@ -111,11 +115,24 @@ class ProxyVpnService : VpnService() {
                 tunFd = fd,
                 profile = profile,
                 settings = settings,
-                selfDisallowed = selfDisallowed
+                initialRules = initialRules,
+                selfDisallowed = selfDisallowed,
+                onAutoRouteResolved = { pattern, action, note ->
+                    repository.saveAutoDetectedRule(pattern, action, note)
+                }
             )
             packetEngine = engine
             engine.start()
             engine.warmUp()
+
+            routingObserverJob?.cancel()
+            routingObserverJob = serviceScope.launch {
+                combine(repository.settingsFlow, repository.routingRulesFlow) { s, rules ->
+                    s to rules
+                }.collect { (s, rules) ->
+                    engine.updateRoutingConfig(s, rules)
+                }
+            }
 
             ProxyTelemetryBus.setConnected(profile.name, profile.endpoint, profile.protocol)
             ProxyTelemetryBus.log(LogLevel.INFO, "VPN", "全局流量接管成功，正在通过 ${profile.endpoint} 转发")
@@ -197,6 +214,8 @@ class ProxyVpnService : VpnService() {
     }
 
     private fun stopTunnelResourcesOnly() {
+        routingObserverJob?.cancel()
+        routingObserverJob = null
         notificationJob?.cancel()
         notificationJob = null
         packetEngine?.stop()
