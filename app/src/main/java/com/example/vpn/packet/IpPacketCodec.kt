@@ -57,6 +57,125 @@ object IpPacketCodec {
         data class Other(override val ip: IpV4Header) : ParsedPacket
     }
 
+    fun parseIpVersion(buffer: ByteArray, length: Int): Int {
+        if (length < 1) return -1
+        return (buffer[0].toInt() ushr 4) and 0x0F
+    }
+
+    /**
+     * When an IPv6 TCP SYN hits the TUN on an IPv4-proxied tunnel, replying immediately with
+     * an IPv6 TCP RST|ACK forces dual-stack Happy Eyeballs clients to fall back to IPv4 in <1ms
+     * instead of bypassing the VPN or hanging for connection timeout.
+     */
+    fun buildIpV6TcpRstForPacket(buffer: ByteArray, length: Int): ByteArray? {
+        if (length < 40 || parseIpVersion(buffer, length) != 6) return null
+        val payloadLen = readU16(buffer, 4)
+        val nextHeader = buffer[6].toInt() and 0xFF
+        if (nextHeader != PROTO_TCP || payloadLen < 20 || length < 40 + 20) return null
+
+        val tcpOffset = 40
+        val srcPort = readU16(buffer, tcpOffset)
+        val dstPort = readU16(buffer, tcpOffset + 2)
+        val seqNum = readU32(buffer, tcpOffset + 4)
+        val ackNum = readU32(buffer, tcpOffset + 8)
+        val flags = buffer[tcpOffset + 13].toInt() and 0x3F
+        if ((flags and TCP_RST) != 0) return null
+
+        val tcpHeaderLen = 20
+        val packet = ByteArray(40 + tcpHeaderLen)
+        packet[0] = 0x60.toByte()
+        writeU16(packet, 4, tcpHeaderLen)
+        packet[6] = PROTO_TCP.toByte()
+        packet[7] = 64.toByte()
+        // Swap src (8..23) and dst (24..39)
+        System.arraycopy(buffer, 24, packet, 8, 16)
+        System.arraycopy(buffer, 8, packet, 24, 16)
+
+        val replySeq = if ((flags and TCP_ACK) != 0) ackNum else 0L
+        val replyAck = (seqNum + if ((flags and TCP_SYN) != 0) 1L else 0L) and 0xFFFFFFFFL
+        val replyFlags = if ((flags and TCP_ACK) != 0) TCP_RST else (TCP_RST or TCP_ACK)
+
+        writeU16(packet, 40, dstPort)
+        writeU16(packet, 42, srcPort)
+        writeU32(packet, 44, replySeq)
+        writeU32(packet, 48, replyAck)
+        packet[52] = ((tcpHeaderLen / 4) shl 4).toByte()
+        packet[53] = replyFlags.toByte()
+        writeU16(packet, 54, 0)
+
+        val checksum = computeIpV6UpperLayerChecksum(
+            packet = packet,
+            nextHeader = PROTO_TCP,
+            upperLayerLen = tcpHeaderLen,
+            checksumFieldOffset = 56
+        )
+        writeU16(packet, 56, checksum)
+        return packet
+    }
+
+    /**
+     * Reply with ICMPv6 Destination Unreachable (Admin Prohibited, Type 1 Code 1) for IPv6 UDP
+     * (e.g., IPv6 DNS or QUIC) so dual-stack apps immediately fall back to IPv4 DNS/TCP.
+     */
+    fun buildIpV6IcmpUnreachableForUdp(buffer: ByteArray, length: Int): ByteArray? {
+        if (length < 48 || parseIpVersion(buffer, length) != 6) return null
+        val nextHeader = buffer[6].toInt() and 0xFF
+        if (nextHeader != PROTO_UDP) return null
+
+        val quotedLen = length.coerceAtMost(512)
+        val icmpLen = 8 + quotedLen
+        val packet = ByteArray(40 + icmpLen)
+        packet[0] = 0x60.toByte()
+        writeU16(packet, 4, icmpLen)
+        packet[6] = 58.toByte() // ICMPv6
+        packet[7] = 64.toByte()
+        System.arraycopy(buffer, 24, packet, 8, 16)
+        System.arraycopy(buffer, 8, packet, 24, 16)
+
+        packet[40] = 1.toByte() // Destination Unreachable
+        packet[41] = 1.toByte() // Communication administratively prohibited
+        System.arraycopy(buffer, 0, packet, 48, quotedLen)
+
+        val checksum = computeIpV6UpperLayerChecksum(
+            packet = packet,
+            nextHeader = 58,
+            upperLayerLen = icmpLen,
+            checksumFieldOffset = 42
+        )
+        writeU16(packet, 42, checksum)
+        return packet
+    }
+
+    private fun computeIpV6UpperLayerChecksum(
+        packet: ByteArray,
+        nextHeader: Int,
+        upperLayerLen: Int,
+        checksumFieldOffset: Int
+    ): Int {
+        var sum = 0L
+        var i = 8
+        while (i < 40) {
+            sum += readU16(packet, i)
+            i += 2
+        }
+        sum += ((upperLayerLen ushr 16) and 0xFFFF)
+        sum += (upperLayerLen and 0xFFFF)
+        sum += (nextHeader and 0xFF)
+
+        val end = 40 + upperLayerLen
+        var j = 40
+        while (j + 1 < end) {
+            if (j != checksumFieldOffset) {
+                sum += readU16(packet, j)
+            }
+            j += 2
+        }
+        if (j < end) {
+            sum += ((packet[j].toInt() and 0xFF) shl 8)
+        }
+        return foldChecksum(sum)
+    }
+
     fun parseIpV4(buffer: ByteArray, length: Int): ParsedPacket? {
         if (length < 20) return null
         val versionAndIhl = buffer[0].toInt() and 0xFF

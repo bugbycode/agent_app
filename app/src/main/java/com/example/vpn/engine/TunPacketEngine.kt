@@ -38,12 +38,18 @@ class TunPacketEngine(
     private val vpnService: VpnService,
     private val tunFd: ParcelFileDescriptor,
     private val profile: ProxyServerProfile,
-    private val settings: ProxySettings
+    private val settings: ProxySettings,
+    private val selfDisallowed: Boolean = false
 ) {
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val proxyClient: ProxyTunnelClient = ProxyClientFactory.create(profile)
     private val running = AtomicBoolean(false)
     private val ipIdGenerator = AtomicInteger(1)
+
+    private val firstTcpLogged = AtomicBoolean(false)
+    private val firstDnsLogged = AtomicBoolean(false)
+    private val firstIpv6Logged = AtomicBoolean(false)
+    private val protectWarnLogged = AtomicBoolean(false)
 
     private val tunWriteChannel = Channel<ByteArray>(capacity = 512)
     private val tcpSessions = ConcurrentHashMap<FlowKey, TcpFlowSession>()
@@ -55,13 +61,44 @@ class TunPacketEngine(
         val dstPort: Int
     )
 
+    suspend fun warmUp() {
+        proxyClient.connectIfNeeded { protectSocket(it) }
+    }
+
+    private fun protectSocket(socket: Socket): Boolean {
+        val protected = vpnService.protect(socket)
+        if (!protected) {
+            if (selfDisallowed) {
+                if (protectWarnLogged.compareAndSet(false, true)) {
+                    ProxyTelemetryBus.log(
+                        LogLevel.WARN,
+                        "VPN",
+                        "protect() 返回 false，已通过 addDisallowedApplication 绕过 TUN"
+                    )
+                }
+                return true
+            }
+            return false
+        }
+        return true
+    }
+
+    private fun protectDatagram(socket: DatagramSocket): Boolean {
+        val protected = vpnService.protect(socket)
+        if (!protected) {
+            if (selfDisallowed) return true
+            return false
+        }
+        return true
+    }
+
     fun start() {
         if (!running.compareAndSet(false, true)) return
 
         ProxyTelemetryBus.log(
             LogLevel.INFO,
             "ENGINE",
-            "TUN 引擎启动 -> ${profile.protocol.displayName} ${profile.endpoint}, MTU=${settings.mtu}, DNS=${settings.dnsServerIp}"
+            "TUN 引擎启动 -> ${profile.protocol.displayName} ${profile.endpoint}, MTU=${settings.mtu}, DNS=${settings.dnsServerIp}, 绕过局域网=${settings.bypassLan}"
         )
 
         val inputStream = FileInputStream(tunFd.fileDescriptor)
@@ -101,7 +138,7 @@ class TunPacketEngine(
         }
 
         engineScope.launch {
-            val buffer = ByteArray(settings.mtu.coerceAtLeast(1500) + 128)
+            val buffer = ByteArray(maxOf(settings.mtu + 256, 32768))
             try {
                 while (isActive && running.get()) {
                     val length = inputStream.read(buffer)
@@ -109,11 +146,16 @@ class TunPacketEngine(
                         if (length < 0) break
                         continue
                     }
-                    val parsed = IpPacketCodec.parseIpV4(buffer, length) ?: continue
-                    when (parsed) {
-                        is IpPacketCodec.ParsedPacket.Tcp -> handleTcpPacket(parsed)
-                        is IpPacketCodec.ParsedPacket.Udp -> handleUdpPacket(parsed)
-                        is IpPacketCodec.ParsedPacket.Other -> Unit
+                    when (IpPacketCodec.parseIpVersion(buffer, length)) {
+                        4 -> {
+                            val parsed = IpPacketCodec.parseIpV4(buffer, length) ?: continue
+                            when (parsed) {
+                                is IpPacketCodec.ParsedPacket.Tcp -> handleTcpPacket(parsed)
+                                is IpPacketCodec.ParsedPacket.Udp -> handleUdpPacket(parsed)
+                                is IpPacketCodec.ParsedPacket.Other -> Unit
+                            }
+                        }
+                        6 -> handleIpV6Packet(buffer, length)
                     }
                 }
             } catch (t: Throwable) {
@@ -141,6 +183,21 @@ class TunPacketEngine(
         tunWriteChannel.trySend(packet)
     }
 
+    private fun handleIpV6Packet(buffer: ByteArray, length: Int) {
+        if (firstIpv6Logged.compareAndSet(false, true)) {
+            ProxyTelemetryBus.log(LogLevel.INFO, "TUN", "已拦截 IPv6 流量并引导回落 IPv4 转发")
+        }
+        val tcpRst = IpPacketCodec.buildIpV6TcpRstForPacket(buffer, length)
+        if (tcpRst != null) {
+            sendToTun(tcpRst)
+            return
+        }
+        val icmpUnreachable = IpPacketCodec.buildIpV6IcmpUnreachableForUdp(buffer, length)
+        if (icmpUnreachable != null) {
+            sendToTun(icmpUnreachable)
+        }
+    }
+
     private fun handleTcpPacket(packet: IpPacketCodec.ParsedPacket.Tcp) {
         val ip = packet.ip
         val tcp = packet.tcp
@@ -157,6 +214,14 @@ class TunPacketEngine(
                 sendRst(ip.dstIp, ip.srcIp, tcp.dstPort, tcp.srcPort, tcp.ackNum, (tcp.seqNum + 1L) and 0xFFFFFFFFL)
                 return
             }
+            if (isNonRoutableControlIp(ip.dstIp)) {
+                sendRst(ip.dstIp, ip.srcIp, tcp.dstPort, tcp.srcPort, 0L, (tcp.seqNum + 1L) and 0xFFFFFFFFL)
+                return
+            }
+            if (firstTcpLogged.compareAndSet(false, true)) {
+                val dstHost = IpPacketCodec.ipIntToString(ip.dstIp)
+                ProxyTelemetryBus.log(LogLevel.INFO, "TUN", "已捕获设备 TCP 流量 -> $dstHost:${tcp.dstPort}")
+            }
             val session = TcpFlowSession(key, initialClientSeq = tcp.seqNum)
             if (tcpSessions.putIfAbsent(key, session) == null) {
                 session.start()
@@ -167,10 +232,20 @@ class TunPacketEngine(
         existing.onPacketFromApp(tcp)
     }
 
+    private fun isNonRoutableControlIp(ip: Int): Boolean {
+        val b0 = (ip ushr 24) and 0xFF
+        val b1 = (ip ushr 16) and 0xFF
+        return b0 == 0 || b0 == 127 || (b0 == 169 && b1 == 254) || b0 >= 224 || ip == TUN_LOCAL_IP_INT
+    }
+
     private fun handleUdpPacket(packet: IpPacketCodec.ParsedPacket.Udp) {
         val ip = packet.ip
         val udp = packet.udp
         if (udp.dstPort == 53 && udp.payload.isNotEmpty()) {
+            if (firstDnsLogged.compareAndSet(false, true)) {
+                val dnsHost = IpPacketCodec.ipIntToString(ip.dstIp)
+                ProxyTelemetryBus.log(LogLevel.INFO, "TUN", "已捕获 DNS 查询 -> $dnsHost:53")
+            }
             ProxyTelemetryBus.onDnsQueryHandled()
             ProxyTelemetryBus.addBytesUp(udp.payload.size.toLong())
             engineScope.launch {
@@ -206,10 +281,17 @@ class TunPacketEngine(
                 sendToTun(responsePacket)
             }
         } catch (t: Throwable) {
+            val hint = if (settings.dnsForwardMode == DnsForwardMode.PROXY_TCP &&
+                (targetDnsIp == "8.8.8.8" || targetDnsIp == "1.1.1.1")
+            ) {
+                "（若服务端在中国大陆，请在设置中改用 223.5.5.5 或直连保护 DNS）"
+            } else {
+                ""
+            }
             ProxyTelemetryBus.log(
                 LogLevel.WARN,
                 "DNS",
-                "DNS 查询失败 ($targetDnsIp): ${t.message}"
+                "DNS 查询失败 ($targetDnsIp): ${t.message}$hint"
             )
         }
     }
@@ -218,7 +300,7 @@ class TunPacketEngine(
         val stream = proxyClient.openStream(
             targetHost = dnsIp,
             targetPort = 53,
-            socketProtector = { vpnService.protect(it) }
+            socketProtector = { protectSocket(it) }
         )
         return stream.use { s ->
             s.setReadTimeoutMs(5000)
@@ -251,7 +333,7 @@ class TunPacketEngine(
     private fun queryDnsDirectUdp(dnsIp: String, query: ByteArray): ByteArray? {
         val socket = DatagramSocket()
         return socket.use { ds ->
-            if (!vpnService.protect(ds)) return null
+            if (!protectDatagram(ds)) return null
             ds.soTimeout = 4000
             val addr = InetAddress.getByName(dnsIp)
             ds.send(DatagramPacket(query, query.size, addr, 53))
@@ -311,7 +393,7 @@ class TunPacketEngine(
                 try {
                     val stream: ProxyStream = if (useDirectLan) {
                         Socket().let { s ->
-                            if (!vpnService.protect(s)) {
+                            if (!protectSocket(s)) {
                                 throw IllegalStateException("protect() failed for direct LAN socket")
                             }
                             s.tcpNoDelay = true
@@ -322,7 +404,7 @@ class TunPacketEngine(
                         proxyClient.openStream(
                             targetHost = dstHost,
                             targetPort = key.dstPort,
-                            socketProtector = { vpnService.protect(it) }
+                            socketProtector = { protectSocket(it) }
                         )
                     }
 
@@ -485,5 +567,6 @@ class TunPacketEngine(
 
     companion object {
         private const val SESSION_IDLE_TIMEOUT_MS = 90_000L
+        private val TUN_LOCAL_IP_INT = IpPacketCodec.ipStringToInt("10.0.0.2")
     }
 }

@@ -61,7 +61,7 @@ class ProxyConfigRepository(private val context: Context) {
                 DnsForwardMode.entries.firstOrNull { it.name == name }
             } ?: DnsForwardMode.PROXY_TCP,
             dnsServerIp = prefs[Keys.DNS_SERVER_IP]?.takeIf { it.isNotBlank() } ?: "8.8.8.8",
-            bypassLan = prefs[Keys.BYPASS_LAN] ?: true,
+            bypassLan = prefs[Keys.BYPASS_LAN] ?: false,
             mtu = (prefs[Keys.MTU] ?: 1500).coerceIn(1280, 1500)
         )
     }
@@ -184,7 +184,7 @@ class ProxyConfigRepository(private val context: Context) {
                     DnsForwardMode.entries.firstOrNull { it.name == name }
                 } ?: DnsForwardMode.PROXY_TCP,
                 dnsServerIp = prefs[Keys.DNS_SERVER_IP]?.takeIf { it.isNotBlank() } ?: "8.8.8.8",
-                bypassLan = prefs[Keys.BYPASS_LAN] ?: true,
+                bypassLan = prefs[Keys.BYPASS_LAN] ?: false,
                 mtu = (prefs[Keys.MTU] ?: 1500).coerceIn(1280, 1500)
             )
             val next = transform(current)

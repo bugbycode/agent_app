@@ -185,6 +185,19 @@ class MtlsMuxTunnelClient(override val profile: ProxyServerProfile) : ProxyTunne
     @Volatile
     private var transport: ActiveTransport? = null
 
+    override suspend fun connectIfNeeded(socketProtector: ((Socket) -> Boolean)?) = withContext(Dispatchers.IO) {
+        if (shutdownFlag.get()) {
+            throw IOException("mTLS tunnel client is shut down")
+        }
+        val active = ensureConnected(socketProtector)
+        active.enqueueFrame(Frame(type = FrameType.HEARTBEAT))
+        ProxyTelemetryBus.log(
+            LogLevel.PROTOCOL,
+            "mTLS",
+            "mTLS 复用隧道已就绪，已向 ${profile.endpoint} 发送初始心跳"
+        )
+    }
+
     override suspend fun openStream(
         targetHost: String,
         targetPort: Int,
@@ -223,6 +236,12 @@ class MtlsMuxTunnelClient(override val profile: ProxyServerProfile) : ProxyTunne
             active.removeStream(token, sendClose = false)
             throw IOException("发送 mTLS CONNECTION 报文失败")
         }
+
+        ProxyTelemetryBus.log(
+            LogLevel.PROTOCOL,
+            "mTLS-TX",
+            "发送 CONNECTION -> $targetHost:$targetPort (${token.take(8)})"
+        )
 
         val ok = try {
             withTimeout(STREAM_OPEN_TIMEOUT_MS) {
@@ -422,6 +441,11 @@ class MtlsMuxTunnelClient(override val profile: ProxyServerProfile) : ProxyTunne
                                 pendingConnects.remove(frame.token)?.complete(true)
                             }
                             FrameType.CONNECTION_ERROR -> {
+                                ProxyTelemetryBus.log(
+                                    LogLevel.WARN,
+                                    "mTLS-RX",
+                                    "服务端拒绝目标建连 (${frame.token.take(8)})"
+                                )
                                 pendingConnects.remove(frame.token)?.complete(false)
                                 activeStreams.remove(frame.token)?.markClosedInternal()
                             }
@@ -448,7 +472,7 @@ class MtlsMuxTunnelClient(override val profile: ProxyServerProfile) : ProxyTunne
                 }
             }
 
-            // IdleState heartbeat (20s write idle) & 60s read idle timeout watchdog
+            // IdleState heartbeat (20s write idle) & 60s read idle watchdog while streams are waiting/active
             heartbeatJob = parentScope.launch {
                 while (isActive && alive.get()) {
                     delay(5_000)
@@ -456,8 +480,9 @@ class MtlsMuxTunnelClient(override val profile: ProxyServerProfile) : ProxyTunne
                     if (now - lastWriteMs.get() >= WRITE_IDLE_HEARTBEAT_MS) {
                         enqueueFrame(Frame(type = FrameType.HEARTBEAT))
                     }
-                    if (now - lastReadMs.get() >= READ_IDLE_TIMEOUT_MS) {
-                        ProxyTelemetryBus.log(LogLevel.WARN, "mTLS", "超过 60s 未收到服务端报文，重连隧道")
+                    val hasPendingOrActive = pendingConnects.isNotEmpty() || activeStreams.isNotEmpty()
+                    if (hasPendingOrActive && now - lastReadMs.get() >= READ_IDLE_TIMEOUT_MS) {
+                        ProxyTelemetryBus.log(LogLevel.WARN, "mTLS", "活跃会话超过 60s 未收到服务端响应，重连隧道")
                         closeAll("60s 读超时")
                         break
                     }

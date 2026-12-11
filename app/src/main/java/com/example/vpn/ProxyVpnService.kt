@@ -90,8 +90,17 @@ class ProxyVpnService : VpnService() {
                 .addRoute("0.0.0.0", 0)
                 .addDnsServer(settings.dnsServerIp)
 
+            // Capture IPv6 as well so dual-stack Wi-Fi/5G apps cannot bypass VPN via IPv6
+            runCatching {
+                builder.addAddress("fd00:10:0:2::2", 128)
+                builder.addRoute("::", 0)
+            }
+
             // Prevent routing loop so our own proxy sockets bypass the TUN interface
-            runCatching { builder.addDisallowedApplication(packageName) }
+            val selfDisallowed = runCatching {
+                builder.addDisallowedApplication(packageName)
+                true
+            }.getOrDefault(false)
 
             val fd = builder.establish()
                 ?: throw IllegalStateException("系统未能创建 TUN 接口（请确认已授予 VPN 权限）")
@@ -101,10 +110,12 @@ class ProxyVpnService : VpnService() {
                 vpnService = this,
                 tunFd = fd,
                 profile = profile,
-                settings = settings
+                settings = settings,
+                selfDisallowed = selfDisallowed
             )
             packetEngine = engine
             engine.start()
+            engine.warmUp()
 
             ProxyTelemetryBus.setConnected(profile.name, profile.endpoint, profile.protocol)
             ProxyTelemetryBus.log(LogLevel.INFO, "VPN", "全局流量接管成功，正在通过 ${profile.endpoint} 转发")

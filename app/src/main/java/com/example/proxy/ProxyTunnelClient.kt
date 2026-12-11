@@ -44,6 +44,8 @@ class SocketProxyStream(private val socket: Socket) : ProxyStream {
 interface ProxyTunnelClient {
     val profile: ProxyServerProfile
 
+    suspend fun connectIfNeeded(socketProtector: ((Socket) -> Boolean)? = null) {}
+
     suspend fun openStream(
         targetHost: String,
         targetPort: Int,

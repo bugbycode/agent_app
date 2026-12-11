@@ -56,7 +56,7 @@ data class ProxySettings(
     val autoStartOnBoot: Boolean = false,
     val dnsForwardMode: DnsForwardMode = DnsForwardMode.PROXY_TCP,
     val dnsServerIp: String = "8.8.8.8",
-    val bypassLan: Boolean = true,
+    val bypassLan: Boolean = false,
     val mtu: Int = 1500
 )
 

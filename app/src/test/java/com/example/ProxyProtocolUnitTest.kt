@@ -159,4 +159,60 @@ class ProxyProtocolUnitTest {
         assertEquals(FrameType.HEARTBEAT, decodedHb.type)
         assertEquals(BugByCodeCodec.DEFAULT_EMPTY_TOKEN, decodedHb.token)
     }
+
+    @Test
+    fun `ipv6 tcp syn generates valid tcpv6 rst ack reply`() {
+        val pkt = ByteArray(60)
+        pkt[0] = 0x60.toByte()
+        pkt[4] = 0x00
+        pkt[5] = 20.toByte()
+        pkt[6] = IpPacketCodec.PROTO_TCP.toByte()
+        pkt[7] = 64.toByte()
+        // src = fd00::2, dst = 2400::1
+        pkt[8] = 0xFD.toByte()
+        pkt[23] = 0x02
+        pkt[24] = 0x24.toByte()
+        pkt[39] = 0x01
+        // srcPort = 40000, dstPort = 443, seq = 100, SYN
+        pkt[40] = (40000 ushr 8).toByte()
+        pkt[41] = (40000 and 0xFF).toByte()
+        pkt[42] = (443 ushr 8).toByte()
+        pkt[43] = (443 and 0xFF).toByte()
+        pkt[47] = 100
+        pkt[52] = 0x50
+        pkt[53] = IpPacketCodec.TCP_SYN.toByte()
+
+        val rst = IpPacketCodec.buildIpV6TcpRstForPacket(pkt, pkt.size)
+        assertNotNull(rst)
+        requireNotNull(rst)
+        assertEquals(6, IpPacketCodec.parseIpVersion(rst, rst.size))
+        assertEquals(60, rst.size)
+        // Swapped addresses: src starts with 0x24, dst starts with 0xFD
+        assertEquals(0x24.toByte(), rst[8])
+        assertEquals(0xFD.toByte(), rst[24])
+        // RST|ACK flags set
+        assertEquals(IpPacketCodec.TCP_RST or IpPacketCodec.TCP_ACK, rst[53].toInt() and 0x3F)
+    }
+
+    @Test
+    fun `ipv6 udp generates valid icmpv6 unreachable reply`() {
+        val pkt = ByteArray(56)
+        pkt[0] = 0x60.toByte()
+        pkt[4] = 0x00
+        pkt[5] = 16.toByte()
+        pkt[6] = IpPacketCodec.PROTO_UDP.toByte()
+        pkt[7] = 64.toByte()
+        pkt[8] = 0xFD.toByte()
+        pkt[24] = 0x20.toByte()
+        pkt[42] = 0x00
+        pkt[43] = 53.toByte()
+
+        val icmp = IpPacketCodec.buildIpV6IcmpUnreachableForUdp(pkt, pkt.size)
+        assertNotNull(icmp)
+        requireNotNull(icmp)
+        assertEquals(6, IpPacketCodec.parseIpVersion(icmp, icmp.size))
+        assertEquals(58, icmp[6].toInt() and 0xFF)
+        assertEquals(1, icmp[40].toInt() and 0xFF)
+        assertEquals(1, icmp[41].toInt() and 0xFF)
+    }
 }
