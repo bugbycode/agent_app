@@ -25,8 +25,8 @@ if "%STORE_PASS%"=="" set "STORE_PASS=changeit"
 for %%F in ("%SRC_KEYSTORE%") do set "OUT_P12=%%~dpnF_android.p12"
 
 echo.
-echo [信息] 正在转换为: "%OUT_P12%"
-keytool -importkeystore -srckeystore "%SRC_KEYSTORE%" -srcstorepass "%STORE_PASS%" -destkeystore "%OUT_P12%" -deststoretype PKCS12 -deststorepass "%STORE_PASS%" -noprompt
+echo [信息] 正在转换为 Android 兼容 PKCS12 格式: "%OUT_P12%"
+keytool -J-Dkeystore.pkcs12.legacy -importkeystore -srckeystore "%SRC_KEYSTORE%" -srcstorepass "%STORE_PASS%" -destkeystore "%OUT_P12%" -deststoretype PKCS12 -deststorepass "%STORE_PASS%" -noprompt
 
 if errorlevel 1 (
     echo.

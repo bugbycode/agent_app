@@ -108,28 +108,62 @@ object MtlsSslFactory {
     }
 
     private fun loadKeyStore(file: File, password: CharArray): KeyStore {
-        val ext = file.extension.lowercase()
-        val candidateTypes = when (ext) {
-            "bks" -> listOf("BKS", "PKCS12")
-            "jks", "keystore" -> throw IOException(
-                "Android 不支持 JKS，请用 keytool 转为 .p12：keytool -importkeystore -srckeystore ${file.name} -destkeystore client.p12 -deststoretype PKCS12"
-            )
-            else -> listOf("PKCS12", "BKS")
+        val header = ByteArray(4)
+        val bytesRead = FileInputStream(file).use { it.read(header) }
+        if (bytesRead < 4) {
+            throw IOException("证书文件过小或为空 (${file.name})")
         }
 
-        var lastError: Throwable? = null
-        for (type in candidateTypes) {
-            try {
-                val ks = KeyStore.getInstance(type)
-                FileInputStream(file).use { fis ->
-                    ks.load(fis, password)
+        val isJks = header[0] == 0xFE.toByte() && header[1] == 0xED.toByte() &&
+            header[2] == 0xFE.toByte() && header[3] == 0xED.toByte()
+        if (isJks) {
+            throw IOException(
+                "检测到 ${file.name} 是 Java JKS 格式，Android 不支持直接读取，请用 convert_keystore_to_p12.bat 转为 .p12 后再导入"
+            )
+        }
+
+        val isAsn1DerPkcs12 = header[0] == 0x30.toByte()
+        if (isAsn1DerPkcs12) {
+            return try {
+                KeyStore.getInstance("PKCS12").apply {
+                    FileInputStream(file).use { fis -> load(fis, password) }
                 }
-                return ks
             } catch (t: Throwable) {
-                lastError = t
+                val rootMsg = generateSequence(t) { it.cause }.lastOrNull()?.message ?: t.message
+                val hint = if (rootMsg?.contains("HmacPBESHA256", ignoreCase = true) == true ||
+                    rootMsg?.contains("PBES2", ignoreCase = true) == true ||
+                    rootMsg?.contains("not available", ignoreCase = true) == true
+                ) {
+                    "（请用 keytool -J-Dkeystore.pkcs12.legacy 重新导出兼容格式 .p12）"
+                } else {
+                    ""
+                }
+                throw IOException("加载 PKCS12 证书失败: $rootMsg$hint", t)
             }
         }
-        throw IOException("无法加载证书 (${file.name})，请检查密码或格式: ${lastError?.message}", lastError)
+
+        val bksVersion = ((header[0].toInt() and 0xFF) shl 24) or
+            ((header[1].toInt() and 0xFF) shl 16) or
+            ((header[2].toInt() and 0xFF) shl 8) or
+            (header[3].toInt() and 0xFF)
+        if (bksVersion == 1 || bksVersion == 2) {
+            val typeCandidates = if (bksVersion == 1) listOf("BKS-V1", "BKS") else listOf("BKS", "BKS-V1")
+            var lastErr: Throwable? = null
+            for (type in typeCandidates) {
+                try {
+                    return KeyStore.getInstance(type).apply {
+                        FileInputStream(file).use { fis -> load(fis, password) }
+                    }
+                } catch (t: Throwable) {
+                    lastErr = t
+                }
+            }
+            throw IOException("加载 BKS 证书失败 (${file.name}): ${lastErr?.message}", lastErr)
+        }
+
+        throw IOException(
+            "不支持的证书格式 (${file.name}, 文件头=${header.joinToString("") { "%02X".format(it) }})，请导入 .p12 / .pfx 或 .bks 证书"
+        )
     }
 
     @SuppressLint("CustomX509TrustManager", "TrustAllX509TrustManager")
