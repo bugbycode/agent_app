@@ -5,7 +5,9 @@ import com.example.model.LogLevel
 import com.example.model.ProxyServerProfile
 import com.example.proxy.BugByCodeCodec.Frame
 import com.example.proxy.BugByCodeCodec.FrameType
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -178,7 +180,12 @@ object MtlsSslFactory {
 
 class MtlsMuxTunnelClient(override val profile: ProxyServerProfile) : ProxyTunnelClient {
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scopeExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        if (throwable !is CancellationException && !shutdownFlag.get()) {
+            ProxyTelemetryBus.log(LogLevel.ERROR, "mTLS", "隧道协程异常: ${throwable.message}")
+        }
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + scopeExceptionHandler)
     private val connectMutex = Mutex()
     private val shutdownFlag = AtomicBoolean(false)
 
@@ -474,18 +481,23 @@ class MtlsMuxTunnelClient(override val profile: ProxyServerProfile) : ProxyTunne
 
             // IdleState heartbeat (20s write idle) & 60s read idle watchdog while streams are waiting/active
             heartbeatJob = parentScope.launch {
-                while (isActive && alive.get()) {
-                    delay(5_000)
-                    val now = System.currentTimeMillis()
-                    if (now - lastWriteMs.get() >= WRITE_IDLE_HEARTBEAT_MS) {
-                        enqueueFrame(Frame(type = FrameType.HEARTBEAT))
+                try {
+                    while (isActive && alive.get()) {
+                        delay(5_000)
+                        val now = System.currentTimeMillis()
+                        if (now - lastWriteMs.get() >= WRITE_IDLE_HEARTBEAT_MS) {
+                            enqueueFrame(Frame(type = FrameType.HEARTBEAT))
+                        }
+                        val hasPendingOrActive = pendingConnects.isNotEmpty() || activeStreams.isNotEmpty()
+                        if (hasPendingOrActive && now - lastReadMs.get() >= READ_IDLE_TIMEOUT_MS) {
+                            ProxyTelemetryBus.log(LogLevel.WARN, "mTLS", "活跃会话超过 60s 未收到服务端响应，重连隧道")
+                            closeAll("60s 读超时")
+                            break
+                        }
                     }
-                    val hasPendingOrActive = pendingConnects.isNotEmpty() || activeStreams.isNotEmpty()
-                    if (hasPendingOrActive && now - lastReadMs.get() >= READ_IDLE_TIMEOUT_MS) {
-                        ProxyTelemetryBus.log(LogLevel.WARN, "mTLS", "活跃会话超过 60s 未收到服务端响应，重连隧道")
-                        closeAll("60s 读超时")
-                        break
-                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
                 }
             }
         }

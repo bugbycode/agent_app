@@ -405,6 +405,7 @@ class ProxyConfigRepository(private val context: Context) {
             if (rawJson.isNullOrBlank()) return emptyList()
             return runCatching {
                 val array = JSONArray(rawJson)
+                val seenIds = HashSet<String>(array.length())
                 buildList {
                     for (i in 0 until array.length()) {
                         val obj = array.getJSONObject(i)
@@ -413,9 +414,14 @@ class ProxyConfigRepository(private val context: Context) {
                             ?: RoutingRuleAction.AUTO
                         val pattern = obj.optString("pattern").trim()
                         if (pattern.isNotEmpty()) {
+                            var ruleId = obj.optString("id").ifBlank { UUID.randomUUID().toString() }
+                            if (!seenIds.add(ruleId)) {
+                                ruleId = UUID.randomUUID().toString()
+                                seenIds.add(ruleId)
+                            }
                             add(
                                 RoutingRule(
-                                    id = obj.optString("id").ifBlank { UUID.randomUUID().toString() },
+                                    id = ruleId,
                                     pattern = pattern,
                                     action = action,
                                     enabled = obj.optBoolean("enabled", true),

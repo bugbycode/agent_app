@@ -20,6 +20,8 @@ import com.example.model.LogLevel
 import com.example.model.ProxyServerProfile
 import com.example.proxy.ProxyTelemetryBus
 import com.example.vpn.engine.TunPacketEngine
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -32,7 +34,14 @@ import kotlinx.coroutines.launch
 
 class ProxyVpnService : VpnService() {
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val serviceExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        if (throwable !is CancellationException) {
+            ProxyTelemetryBus.log(LogLevel.ERROR, "VPN", "后台服务异常: ${throwable.message}")
+            ProxyTelemetryBus.setDisconnected(throwable.message ?: "VPN 服务异常")
+        }
+    }
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + serviceExceptionHandler)
     private var tunInterface: ParcelFileDescriptor? = null
     private var packetEngine: TunPacketEngine? = null
     private var notificationJob: Job? = null
@@ -64,27 +73,27 @@ class ProxyVpnService : VpnService() {
     }
 
     private suspend fun startVpnTunnel() {
-        val repository = ProxyConfigRepository(applicationContext)
-        val profile = repository.getActiveServer()
-        if (profile == null || profile.host.isBlank() || profile.port !in 1..65535) {
-            val msg = "未配置有效的代理服务器地址或端口"
-            ProxyTelemetryBus.log(LogLevel.ERROR, "VPN", msg)
-            ProxyTelemetryBus.setDisconnected(msg)
-            stopSelf()
-            return
-        }
-
-        val settings = repository.getSettings()
-        stopTunnelResourcesOnly()
-
-        ProxyTelemetryBus.setConnecting(profile.name, profile.endpoint, profile.protocol)
-        ProxyTelemetryBus.log(
-            LogLevel.INFO,
-            "VPN",
-            "正在启动代理隧道: ${profile.name} (${profile.protocol.displayName} @ ${profile.endpoint})"
-        )
-
         try {
+            val repository = ProxyConfigRepository(applicationContext)
+            val profile = repository.getActiveServer()
+            if (profile == null || profile.host.isBlank() || profile.port !in 1..65535) {
+                val msg = "未配置有效的代理服务器地址或端口"
+                ProxyTelemetryBus.log(LogLevel.ERROR, "VPN", msg)
+                ProxyTelemetryBus.setDisconnected(msg)
+                stopSelf()
+                return
+            }
+
+            val settings = repository.getSettings()
+            stopTunnelResourcesOnly()
+
+            ProxyTelemetryBus.setConnecting(profile.name, profile.endpoint, profile.protocol)
+            ProxyTelemetryBus.log(
+                LogLevel.INFO,
+                "VPN",
+                "正在启动代理隧道: ${profile.name} (${profile.protocol.displayName} @ ${profile.endpoint})"
+            )
+
             val builder = Builder()
                 .setSession("NetRelay - ${profile.name}")
                 .setMtu(settings.mtu)
@@ -127,16 +136,24 @@ class ProxyVpnService : VpnService() {
 
             routingObserverJob?.cancel()
             routingObserverJob = serviceScope.launch {
-                combine(repository.settingsFlow, repository.routingRulesFlow) { s, rules ->
-                    s to rules
-                }.collect { (s, rules) ->
-                    engine.updateRoutingConfig(s, rules)
+                try {
+                    combine(repository.settingsFlow, repository.routingRulesFlow) { s, rules ->
+                        s to rules
+                    }.collect { (s, rules) ->
+                        engine.updateRoutingConfig(s, rules)
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    ProxyTelemetryBus.log(LogLevel.WARN, "VPN", "规则热更新监听异常: ${t.message}")
                 }
             }
 
             ProxyTelemetryBus.setConnected(profile.name, profile.endpoint, profile.protocol)
             ProxyTelemetryBus.log(LogLevel.INFO, "VPN", "全局流量接管成功，正在通过 ${profile.endpoint} 转发")
             startNotificationUpdater(profile)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             val msg = t.message ?: "启动 VPN 失败"
             ProxyTelemetryBus.log(LogLevel.ERROR, "VPN", msg)
@@ -149,14 +166,19 @@ class ProxyVpnService : VpnService() {
     private fun startNotificationUpdater(profile: ProxyServerProfile) {
         notificationJob?.cancel()
         notificationJob = serviceScope.launch {
-            while (isActive) {
-                val snap = ProxyTelemetryBus.traffic.value
-                if (snap.status == ConnectionStatus.CONNECTED) {
-                    val subtitle = "${profile.protocol.displayName} ${profile.endpoint} · ↑${formatRate(snap.uploadBytesPerSec)} ↓${formatRate(snap.downloadBytesPerSec)}"
-                    val manager = getSystemService(NotificationManager::class.java)
-                    manager?.notify(NOTIFICATION_ID, buildNotification(getString(R.string.vpn_notification_title), subtitle))
+            try {
+                while (isActive) {
+                    val snap = ProxyTelemetryBus.traffic.value
+                    if (snap.status == ConnectionStatus.CONNECTED) {
+                        val subtitle = "${profile.protocol.displayName} ${profile.endpoint} · ↑${formatRate(snap.uploadBytesPerSec)} ↓${formatRate(snap.downloadBytesPerSec)}"
+                        val manager = getSystemService(NotificationManager::class.java)
+                        manager?.notify(NOTIFICATION_ID, buildNotification(getString(R.string.vpn_notification_title), subtitle))
+                    }
+                    delay(1500)
                 }
-                delay(1500)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
             }
         }
     }

@@ -18,13 +18,16 @@ import com.example.proxy.ProxyTunnelClient
 import com.example.proxy.RoutingRuleMatcher
 import com.example.proxy.SocketProxyStream
 import com.example.vpn.packet.IpPacketCodec
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -56,7 +59,13 @@ class TunPacketEngine(
         BOTH_FAILED_LOCAL
     }
 
-    private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val engineExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        if (throwable !is CancellationException && running.get()) {
+            ProxyTelemetryBus.log(LogLevel.ERROR, "ENGINE", "TUN 后台异常: ${throwable.message}")
+        }
+    }
+
+    private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + engineExceptionHandler)
     private val proxyClient: ProxyTunnelClient = ProxyClientFactory.create(profile)
     private val running = AtomicBoolean(false)
     private val ipIdGenerator = AtomicInteger(1)
@@ -170,22 +179,32 @@ class TunPacketEngine(
         }
 
         engineScope.launch {
-            while (isActive && running.get()) {
-                ProxyTelemetryBus.publishRateTick()
-                delay(1000)
+            try {
+                while (isActive && running.get()) {
+                    ProxyTelemetryBus.publishRateTick()
+                    delay(1000)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
             }
         }
 
         engineScope.launch {
-            while (isActive && running.get()) {
-                delay(15_000)
-                val cutoff = System.currentTimeMillis() - SESSION_IDLE_TIMEOUT_MS
-                for ((key, session) in tcpSessions) {
-                    if (session.lastActiveMs.get() < cutoff || session.isClosed.get()) {
-                        tcpSessions.remove(key)
-                        session.close()
+            try {
+                while (isActive && running.get()) {
+                    delay(15_000)
+                    val cutoff = System.currentTimeMillis() - SESSION_IDLE_TIMEOUT_MS
+                    for ((key, session) in tcpSessions) {
+                        if (session.lastActiveMs.get() < cutoff || session.isClosed.get()) {
+                            tcpSessions.remove(key)
+                            session.close()
+                        }
                     }
                 }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
             }
         }
 
@@ -314,23 +333,23 @@ class TunPacketEngine(
         dnsPayload: ByteArray
     ) {
         val targetDnsIp = IpPacketCodec.ipIntToString(dstIp)
-        val queryDomain = DnsPacketParser.extractQueryDomain(dnsPayload)
         val activeSettings = currentSettings
         val activeRules = currentRules
-
-        val domainRuleDecision = if (queryDomain != null) {
-            RoutingRuleMatcher.evaluate(
-                domain = queryDomain,
-                ipInt = null,
-                rules = activeRules,
-                defaultMode = activeSettings.defaultRoutingMode,
-                legacyBypassLan = activeSettings.bypassLan
-            )
-        } else {
-            null
-        }
+        var queryDomain: String? = null
 
         try {
+            queryDomain = DnsPacketParser.extractQueryDomain(dnsPayload)
+            val domainRuleDecision = if (queryDomain != null) {
+                RoutingRuleMatcher.evaluate(
+                    domain = queryDomain,
+                    ipInt = null,
+                    rules = activeRules,
+                    defaultMode = activeSettings.defaultRoutingMode,
+                    legacyBypassLan = activeSettings.bypassLan
+                )
+            } else {
+                null
+            }
             val responseBytes = when {
                 domainRuleDecision == RoutingRuleAction.DIRECT -> {
                     runCatching { queryDnsDirectUdp(targetDnsIp, dnsPayload) }.getOrNull()
@@ -703,60 +722,79 @@ class TunPacketEngine(
                         "建立连接 -> $targetLabel:${key.dstPort}"
                     )
 
-                    val writerJob = launch {
-                        for (chunk in outboundToProxy) {
-                            if (isClosed.get()) break
-                            stream.write(chunk)
-                            ProxyTelemetryBus.addBytesUp(chunk.size.toLong())
-                            lastActiveMs.set(System.currentTimeMillis())
+                    coroutineScope {
+                        val writerJob = launch {
+                            try {
+                                for (chunk in outboundToProxy) {
+                                    if (isClosed.get()) break
+                                    stream.write(chunk)
+                                    ProxyTelemetryBus.addBytesUp(chunk.size.toLong())
+                                    lastActiveMs.set(System.currentTimeMillis())
+                                }
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (_: Throwable) {
+                                // Broken/closed socket on write; close stream so readerJob exits cleanly
+                                runCatching { stream.close() }
+                            }
                         }
+
+                        val readerJob = launch {
+                            val readBuf = ByteArray(maxSegmentPayload)
+                            try {
+                                while (isActive && !isClosed.get()) {
+                                    val read = stream.read(readBuf)
+                                    if (read < 0) break
+                                    if (read == 0) continue
+
+                                    lastActiveMs.set(System.currentTimeMillis())
+                                    ProxyTelemetryBus.addBytesDown(read.toLong())
+
+                                    val payload = readBuf.copyOfRange(0, read)
+                                    val seq = serverSeq.getAndAdd(read.toLong()) and 0xFFFFFFFFL
+                                    val dataPkt = IpPacketCodec.buildTcpPacket(
+                                        srcIp = key.dstIp,
+                                        dstIp = key.srcIp,
+                                        srcPort = key.dstPort,
+                                        dstPort = key.srcPort,
+                                        seqNum = seq,
+                                        ackNum = clientNextSeq.get(),
+                                        flags = IpPacketCodec.TCP_PSH or IpPacketCodec.TCP_ACK,
+                                        windowSize = 65535,
+                                        payload = payload,
+                                        ipId = nextIpId()
+                                    )
+                                    sendToTun(dataPkt)
+                                }
+
+                                if (!isClosed.get()) {
+                                    val finPkt = IpPacketCodec.buildTcpPacket(
+                                        srcIp = key.dstIp,
+                                        dstIp = key.srcIp,
+                                        srcPort = key.dstPort,
+                                        dstPort = key.srcPort,
+                                        seqNum = serverSeq.getAndIncrement() and 0xFFFFFFFFL,
+                                        ackNum = clientNextSeq.get(),
+                                        flags = IpPacketCodec.TCP_FIN or IpPacketCodec.TCP_ACK,
+                                        windowSize = 65535,
+                                        ipId = nextIpId()
+                                    )
+                                    sendToTun(finPkt)
+                                }
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (t: Throwable) {
+                                if (!isClosed.get()) {
+                                    throw t
+                                }
+                            }
+                        }
+
+                        readerJob.join()
+                        writerJob.cancel()
                     }
-
-                    val readerJob = launch {
-                        val readBuf = ByteArray(maxSegmentPayload)
-                        while (isActive && !isClosed.get()) {
-                            val read = stream.read(readBuf)
-                            if (read < 0) break
-                            if (read == 0) continue
-
-                            lastActiveMs.set(System.currentTimeMillis())
-                            ProxyTelemetryBus.addBytesDown(read.toLong())
-
-                            val payload = readBuf.copyOfRange(0, read)
-                            val seq = serverSeq.getAndAdd(read.toLong()) and 0xFFFFFFFFL
-                            val dataPkt = IpPacketCodec.buildTcpPacket(
-                                srcIp = key.dstIp,
-                                dstIp = key.srcIp,
-                                srcPort = key.dstPort,
-                                dstPort = key.srcPort,
-                                seqNum = seq,
-                                ackNum = clientNextSeq.get(),
-                                flags = IpPacketCodec.TCP_PSH or IpPacketCodec.TCP_ACK,
-                                windowSize = 65535,
-                                payload = payload,
-                                ipId = nextIpId()
-                            )
-                            sendToTun(dataPkt)
-                        }
-
-                        if (!isClosed.get()) {
-                            val finPkt = IpPacketCodec.buildTcpPacket(
-                                srcIp = key.dstIp,
-                                dstIp = key.srcIp,
-                                srcPort = key.dstPort,
-                                dstPort = key.srcPort,
-                                seqNum = serverSeq.getAndIncrement() and 0xFFFFFFFFL,
-                                ackNum = clientNextSeq.get(),
-                                flags = IpPacketCodec.TCP_FIN or IpPacketCodec.TCP_ACK,
-                                windowSize = 65535,
-                                ipId = nextIpId()
-                            )
-                            sendToTun(finPkt)
-                        }
-                    }
-
-                    readerJob.join()
-                    writerJob.cancel()
+                } catch (ce: CancellationException) {
+                    throw ce
                 } catch (t: Throwable) {
                     if (!isClosed.get()) {
                         ProxyTelemetryBus.log(
