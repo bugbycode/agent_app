@@ -43,6 +43,7 @@ import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -154,7 +155,7 @@ fun ServersScreen(
             }
         } else {
             LazyVerticalGrid(
-                columns = GridCells.Fixed(if (isWideLayout) 2 else 1),
+                columns = GridCells.Adaptive(minSize = 360.dp),
                 contentPadding = PaddingValues(
                     start = if (isWideLayout) 24.dp else 16.dp,
                     end = if (isWideLayout) 24.dp else 16.dp,
@@ -185,6 +186,7 @@ fun ServersScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ServerProfileCard(
     profile: ProxyServerProfile,
@@ -200,6 +202,9 @@ private fun ServerProfileCard(
     } else {
         MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
     }
+    val hasCertBadge = profile.protocol == ProxyProtocol.MTLS_MUX && profile.hasClientCertificate
+    val hasAuthBadge = !hasCertBadge && profile.hasCredentials
+    val hasLatencyBadge = profile.latencyMs != null
 
     Surface(
         shape = RoundedCornerShape(20.dp),
@@ -216,7 +221,7 @@ private fun ServerProfileCard(
             .clickable(onClick = onSelect)
             .testTag("server_card_${profile.id}")
     ) {
-        Column(modifier = Modifier.padding(16.dp)) {
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
@@ -244,21 +249,18 @@ private fun ServerProfileCard(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+                Spacer(modifier = Modifier.width(8.dp))
                 ProtocolBadge(protocol = profile.protocol)
             }
 
-            Spacer(modifier = Modifier.height(12.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+            if (hasCertBadge || hasAuthBadge || hasLatencyBadge) {
+                Spacer(modifier = Modifier.height(10.dp))
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    if (profile.protocol == ProxyProtocol.MTLS_MUX && profile.hasClientCertificate) {
+                    if (hasCertBadge) {
                         Surface(
                             shape = RoundedCornerShape(8.dp),
                             color = EmeraldConnected.copy(alpha = 0.14f)
@@ -279,11 +281,12 @@ private fun ServerProfileCard(
                                     style = MaterialTheme.typography.labelSmall,
                                     color = EmeraldConnected,
                                     maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.widthIn(max = 200.dp)
                                 )
                             }
                         }
-                    } else if (profile.hasCredentials) {
+                    } else if (hasAuthBadge) {
                         Surface(
                             shape = RoundedCornerShape(8.dp),
                             color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f)
@@ -308,7 +311,7 @@ private fun ServerProfileCard(
                         }
                     }
 
-                    if (profile.latencyMs != null) {
+                    if (hasLatencyBadge) {
                         Surface(
                             shape = RoundedCornerShape(8.dp),
                             color = EmeraldConnected.copy(alpha = 0.15f)
@@ -322,35 +325,48 @@ private fun ServerProfileCard(
                         }
                     }
                 }
+            }
 
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(
-                        onClick = onTest,
-                        enabled = !isTesting,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("test_server_${profile.id}")
-                    ) {
-                        Icon(Icons.Rounded.Speed, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(if (isTesting) "测试中" else "测速")
-                    }
-                    IconButton(
-                        onClick = onEdit,
-                        modifier = Modifier.minimumInteractiveComponentSize()
-                    ) {
-                        Icon(Icons.Rounded.Edit, contentDescription = "编辑节点")
-                    }
-                    IconButton(
-                        onClick = onDelete,
-                        modifier = Modifier.minimumInteractiveComponentSize()
-                    ) {
-                        Icon(
-                            Icons.Rounded.DeleteOutline,
-                            contentDescription = "删除节点",
-                            tint = MaterialTheme.colorScheme.error
-                        )
-                    }
+            Spacer(modifier = Modifier.height(10.dp))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.22f))
+            Spacer(modifier = Modifier.height(4.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(
+                    onClick = onTest,
+                    enabled = !isTesting,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("test_server_${profile.id}")
+                ) {
+                    Icon(Icons.Rounded.Speed, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(if (isTesting) "测试中" else "测速")
+                }
+                Spacer(modifier = Modifier.width(4.dp))
+                IconButton(
+                    onClick = onEdit,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("edit_server_${profile.id}")
+                ) {
+                    Icon(Icons.Rounded.Edit, contentDescription = "编辑节点")
+                }
+                IconButton(
+                    onClick = onDelete,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("delete_server_${profile.id}")
+                ) {
+                    Icon(
+                        Icons.Rounded.DeleteOutline,
+                        contentDescription = "删除节点",
+                        tint = MaterialTheme.colorScheme.error
+                    )
                 }
             }
         }

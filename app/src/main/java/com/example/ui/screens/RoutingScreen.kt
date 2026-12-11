@@ -107,148 +107,130 @@ fun RoutingScreen(
     var showRuleDialog by remember { mutableStateOf(false) }
     var editingRule by remember { mutableStateOf<RoutingRule?>(null) }
 
+    var selectedTab by remember { mutableIntStateOf(0) }
+    val horizontalPadding = if (isWideLayout) 24.dp else 14.dp
+
     Scaffold(
         modifier = modifier.fillMaxSize(),
         containerColor = MaterialTheme.colorScheme.background
     ) { innerPadding ->
-        if (isWideLayout) {
-            Row(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-                    .padding(horizontal = 24.dp, vertical = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(20.dp)
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            TabRow(
+                selectedTabIndex = selectedTab,
+                containerColor = MaterialTheme.colorScheme.surface
             ) {
-                Column(
-                    modifier = Modifier
-                        .weight(0.46f)
-                        .fillMaxHeight(),
-                    verticalArrangement = Arrangement.spacedBy(16.dp)
-                ) {
-                    DefaultPolicyCard(
-                        selectedMode = state.settings.defaultRoutingMode,
-                        rules = state.routingRules,
-                        probeCount = state.routeRecords.size,
-                        onModeSelected = onDefaultModeChanged,
-                        onClearProbeCache = onClearProbeCache
-                    )
-                    RecentProbesCard(
-                        records = state.routeRecords,
-                        onQuickSetRoute = onQuickSetTargetRoute,
-                        onClearProbeCache = onClearProbeCache,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-
-                RulesListPane(
-                    rules = state.routingRules,
-                    onAddRule = {
-                        editingRule = null
-                        showRuleDialog = true
-                    },
-                    onEditRule = { rule ->
-                        editingRule = rule
-                        showRuleDialog = true
-                    },
-                    onDeleteRule = onDeleteRule,
-                    onToggleRuleEnabled = onToggleRuleEnabled,
-                    onQuickChangeAction = { rule, nextAction ->
-                        onSaveRule(
-                            rule.copy(
-                                action = nextAction,
-                                autoDetected = nextAction == RoutingRuleAction.AUTO && rule.autoDetected,
-                                note = if (nextAction == RoutingRuleAction.AUTO) {
-                                    "待重新探测本地可达性"
-                                } else {
-                                    "手动强制: ${nextAction.shortLabel}"
-                                }
-                            )
+                Tab(
+                    selected = selectedTab == 0,
+                    onClick = { selectedTab = 0 },
+                    text = {
+                        Text(
+                            text = "分流规则 (${state.routingRules.size})",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     },
-                    onClearAutoRules = onClearAutoRules,
-                    modifier = Modifier
-                        .weight(0.54f)
-                        .fillMaxHeight()
+                    modifier = Modifier.testTag("routing_tab_rules")
+                )
+                Tab(
+                    selected = selectedTab == 1,
+                    onClick = { selectedTab = 1 },
+                    text = {
+                        Text(
+                            text = "实时探测 (${state.routeRecords.size})",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    modifier = Modifier.testTag("routing_tab_probes")
+                )
+                Tab(
+                    selected = selectedTab == 2,
+                    onClick = { selectedTab = 2 },
+                    text = {
+                        Text(
+                            text = "默认策略",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    modifier = Modifier.testTag("routing_tab_policy")
                 )
             }
-        } else {
-            var selectedTab by remember { mutableIntStateOf(0) }
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-            ) {
-                TabRow(
-                    selectedTabIndex = selectedTab,
-                    containerColor = MaterialTheme.colorScheme.surface
-                ) {
-                    Tab(
-                        selected = selectedTab == 0,
-                        onClick = { selectedTab = 0 },
-                        text = { Text("分流规则 (${state.routingRules.size})") },
-                        modifier = Modifier.testTag("routing_tab_rules")
-                    )
-                    Tab(
-                        selected = selectedTab == 1,
-                        onClick = { selectedTab = 1 },
-                        text = { Text("默认策略与探测 (${state.routeRecords.size})") },
-                        modifier = Modifier.testTag("routing_tab_probes")
-                    )
-                }
 
-                if (selectedTab == 0) {
-                    RulesListPane(
-                        rules = state.routingRules,
-                        onAddRule = {
-                            editingRule = null
-                            showRuleDialog = true
-                        },
-                        onEditRule = { rule ->
-                            editingRule = rule
-                            showRuleDialog = true
-                        },
-                        onDeleteRule = onDeleteRule,
-                        onToggleRuleEnabled = onToggleRuleEnabled,
-                        onQuickChangeAction = { rule, nextAction ->
-                            onSaveRule(
-                                rule.copy(
-                                    action = nextAction,
-                                    autoDetected = nextAction == RoutingRuleAction.AUTO && rule.autoDetected,
-                                    note = if (nextAction == RoutingRuleAction.AUTO) {
-                                        "待重新探测本地可达性"
-                                    } else {
-                                        "手动强制: ${nextAction.shortLabel}"
-                                    }
-                                )
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentAlignment = Alignment.TopCenter
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .widthIn(max = 920.dp)
+                        .padding(horizontal = horizontalPadding, vertical = 12.dp)
+                ) {
+                    when (selectedTab) {
+                        0 -> {
+                            RulesListPane(
+                                rules = state.routingRules,
+                                onAddRule = {
+                                    editingRule = null
+                                    showRuleDialog = true
+                                },
+                                onEditRule = { rule ->
+                                    editingRule = rule
+                                    showRuleDialog = true
+                                },
+                                onDeleteRule = onDeleteRule,
+                                onToggleRuleEnabled = onToggleRuleEnabled,
+                                onQuickChangeAction = { rule, nextAction ->
+                                    onSaveRule(
+                                        rule.copy(
+                                            action = nextAction,
+                                            autoDetected = nextAction == RoutingRuleAction.AUTO && rule.autoDetected,
+                                            note = if (nextAction == RoutingRuleAction.AUTO) {
+                                                "待重新探测本地可达性"
+                                            } else {
+                                                "手动强制: ${nextAction.shortLabel}"
+                                            }
+                                        )
+                                    )
+                                },
+                                onClearAutoRules = onClearAutoRules,
+                                modifier = Modifier.fillMaxSize()
                             )
-                        },
-                        onClearAutoRules = onClearAutoRules,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(horizontal = 16.dp, vertical = 12.dp)
-                    )
-                } else {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .verticalScroll(rememberScrollState())
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(14.dp)
-                    ) {
-                        DefaultPolicyCard(
-                            selectedMode = state.settings.defaultRoutingMode,
-                            rules = state.routingRules,
-                            probeCount = state.routeRecords.size,
-                            onModeSelected = onDefaultModeChanged,
-                            onClearProbeCache = onClearProbeCache
-                        )
-                        RecentProbesCard(
-                            records = state.routeRecords,
-                            onQuickSetRoute = onQuickSetTargetRoute,
-                            onClearProbeCache = onClearProbeCache,
-                            modifier = Modifier.height(440.dp)
-                        )
-                        Spacer(modifier = Modifier.height(24.dp))
+                        }
+
+                        1 -> {
+                            RecentProbesCard(
+                                records = state.routeRecords,
+                                onQuickSetRoute = onQuickSetTargetRoute,
+                                onClearProbeCache = onClearProbeCache,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+
+                        else -> {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .verticalScroll(rememberScrollState()),
+                                verticalArrangement = Arrangement.spacedBy(14.dp)
+                            ) {
+                                DefaultPolicyCard(
+                                    selectedMode = state.settings.defaultRoutingMode,
+                                    rules = state.routingRules,
+                                    probeCount = state.routeRecords.size,
+                                    onModeSelected = onDefaultModeChanged,
+                                    onClearProbeCache = onClearProbeCache
+                                )
+                                Spacer(modifier = Modifier.height(16.dp))
+                            }
+                        }
                     }
                 }
             }
@@ -459,14 +441,14 @@ private fun RulesListPane(
         modifier = modifier
     ) {
         Column(modifier = Modifier.fillMaxSize().padding(14.dp)) {
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.padding(vertical = 6.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Public,
@@ -478,9 +460,7 @@ private fun RulesListPane(
                     Text(
                         text = "站点端口 / IP 分流规则",
                         style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        color = MaterialTheme.colorScheme.onSurface
                     )
                 }
 
@@ -652,9 +632,9 @@ private fun RoutingRuleCard(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
+                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                    FlowRow(
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Surface(
@@ -683,22 +663,23 @@ private fun RoutingRuleCard(
                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                             )
                         }
-                        Text(
-                            text = rule.pattern,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
                     }
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = rule.pattern,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
                     if (rule.note.isNotBlank()) {
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
                             text = rule.note,
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
@@ -759,13 +740,17 @@ private fun RoutingRuleCard(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(
                         onClick = onEdit,
-                        modifier = Modifier.minimumInteractiveComponentSize()
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("edit_rule_${rule.id}")
                     ) {
                         Icon(Icons.Rounded.Edit, contentDescription = "编辑规则")
                     }
                     IconButton(
                         onClick = onDelete,
-                        modifier = Modifier.minimumInteractiveComponentSize()
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("delete_rule_${rule.id}")
                     ) {
                         Icon(
                             Icons.Rounded.DeleteOutline,
@@ -779,6 +764,7 @@ private fun RoutingRuleCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RecentProbesCard(
     records: List<RouteTraceRecord>,
@@ -825,7 +811,10 @@ private fun RecentProbesCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
                     Icon(
                         imageVector = Icons.Rounded.Radar,
                         contentDescription = null,
@@ -836,11 +825,16 @@ private fun RecentProbesCard(
                     Text(
                         text = "实时探测与分流记录",
                         style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
                 if (records.isNotEmpty()) {
-                    TextButton(onClick = onClearProbeCache) {
+                    TextButton(
+                        onClick = onClearProbeCache,
+                        modifier = Modifier.minimumInteractiveComponentSize()
+                    ) {
                         Text("清空")
                     }
                 }
@@ -858,7 +852,8 @@ private fun RecentProbesCard(
                     Text(
                         text = "代理运行后将在此显示每个域名/IP 的首次探测结果，可一键固定为「远程」或「本地」规则",
                         style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(20.dp)
                     )
                 }
             } else {
@@ -915,12 +910,14 @@ private fun RecentProbesCard(
 
                                 Spacer(modifier = Modifier.height(6.dp))
 
-                                Row(
+                                FlowRow(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
-                                    SummaryBadge(item.outcome.label, outcomeColor)
+                                    Box(modifier = Modifier.padding(vertical = 4.dp)) {
+                                        SummaryBadge(item.outcome.label, outcomeColor)
+                                    }
                                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                         TextButton(
                                             onClick = { onQuickSetRoute("${item.target}:${item.port}", RoutingRuleAction.PROXY) },
