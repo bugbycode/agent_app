@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -171,7 +170,7 @@ fun RoutingScreen(
                     modifier = Modifier
                         .fillMaxSize()
                         .widthIn(max = 920.dp)
-                        .padding(horizontal = horizontalPadding, vertical = 12.dp)
+                        .padding(horizontal = horizontalPadding)
                 ) {
                     when (selectedTab) {
                         0 -> {
@@ -218,7 +217,8 @@ fun RoutingScreen(
                             Column(
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .verticalScroll(rememberScrollState()),
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(top = 12.dp, bottom = 24.dp),
                                 verticalArrangement = Arrangement.spacedBy(14.dp)
                             ) {
                                 DefaultPolicyCard(
@@ -228,7 +228,6 @@ fun RoutingScreen(
                                     onModeSelected = onDefaultModeChanged,
                                     onClearProbeCache = onClearProbeCache
                                 )
-                                Spacer(modifier = Modifier.height(16.dp))
                             }
                         }
                     }
@@ -434,99 +433,110 @@ private fun RulesListPane(
         }
     }
 
-    Surface(
-        shape = RoundedCornerShape(20.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
-        modifier = modifier
+    LazyColumn(
+        state = listState,
+        contentPadding = PaddingValues(top = 12.dp, bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = modifier.fillMaxSize()
     ) {
-        Column(modifier = Modifier.fillMaxSize().padding(14.dp)) {
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+        item(key = "rules_controls") {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(vertical = 6.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Public,
-                        contentDescription = null,
-                        tint = EmeraldConnected,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "站点端口 / IP 分流规则",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                }
-
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (hasAutoRules) {
-                        TextButton(
-                            onClick = onClearAutoRules,
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .testTag("clear_auto_rules_button")
+                Column(modifier = Modifier.padding(14.dp)) {
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(vertical = 6.dp)
                         ) {
-                            Text("清空自动")
+                            Icon(
+                                imageVector = Icons.Rounded.Public,
+                                contentDescription = null,
+                                tint = EmeraldConnected,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "站点端口 / IP 分流规则",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (hasAutoRules) {
+                                TextButton(
+                                    onClick = onClearAutoRules,
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("clear_auto_rules_button")
+                                ) {
+                                    Text("清空自动")
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = onAddRule,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("header_add_rule_button")
+                            ) {
+                                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("新增")
+                            }
                         }
                     }
-                    OutlinedButton(
-                        onClick = onAddRule,
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = { Text("搜索域名、站点:端口、IP 或备注…") },
+                        singleLine = true,
                         modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("header_add_rule_button")
+                            .fillMaxWidth()
+                            .testTag("routing_search_input")
+                    )
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("新增")
+                        RuleFilterOption.entries.forEach { option ->
+                            FilterChip(
+                                selected = filter == option,
+                                onClick = { filter = option },
+                                label = { Text(option.label) }
+                            )
+                        }
                     }
                 }
             }
+        }
 
-            Spacer(modifier = Modifier.height(8.dp))
-
-            OutlinedTextField(
-                value = searchQuery,
-                onValueChange = { searchQuery = it },
-                placeholder = { Text("搜索域名、站点:端口、IP 或备注…") },
-                singleLine = true,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("routing_search_input")
-            )
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                RuleFilterOption.entries.forEach { option ->
-                    FilterChip(
-                        selected = filter == option,
-                        onClick = { filter = option },
-                        label = { Text(option.label) }
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(8.dp))
-            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
-            Spacer(modifier = Modifier.height(8.dp))
-
-            if (filtered.isEmpty()) {
-                Box(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center
+        if (filtered.isEmpty()) {
+            item(key = "rules_empty") {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier.padding(20.dp)
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(24.dp)
                     ) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.AltRoute,
@@ -556,29 +566,21 @@ private fun RulesListPane(
                         }
                     }
                 }
-            } else {
-                LazyColumn(
-                    state = listState,
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                    contentPadding = PaddingValues(bottom = 8.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                ) {
-                    items(pagedRules, key = { it.id }) { rule ->
-                        RoutingRuleCard(
-                            rule = rule,
-                            onToggleEnabled = { onToggleRuleEnabled(rule.id, it) },
-                            onSelectAction = { next ->
-                                onQuickChangeAction(rule, next)
-                            },
-                            onEdit = { onEditRule(rule) },
-                            onDelete = { onDeleteRule(rule.id) }
-                        )
-                    }
-                }
+            }
+        } else {
+            items(pagedRules, key = { it.id }) { rule ->
+                RoutingRuleCard(
+                    rule = rule,
+                    onToggleEnabled = { onToggleRuleEnabled(rule.id, it) },
+                    onSelectAction = { next ->
+                        onQuickChangeAction(rule, next)
+                    },
+                    onEdit = { onEditRule(rule) },
+                    onDelete = { onDeleteRule(rule.id) }
+                )
+            }
 
-                Spacer(modifier = Modifier.height(6.dp))
+            item(key = "rules_pagination") {
                 PaginationBar(
                     currentPage = safePage,
                     totalPages = totalPages,
@@ -617,7 +619,11 @@ private fun RoutingRuleCard(
 
     Surface(
         shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surface.copy(alpha = if (rule.enabled) 0.85f else 0.45f),
+        color = if (rule.enabled) {
+            MaterialTheme.colorScheme.surfaceContainer
+        } else {
+            MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.5f)
+        },
         border = BorderStroke(
             1.dp,
             if (rule.enabled) actionColor.copy(alpha = 0.4f)
@@ -799,148 +805,152 @@ private fun RecentProbesCard(
         }
     }
 
-    Surface(
-        shape = RoundedCornerShape(20.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
-        modifier = modifier.fillMaxWidth()
+    LazyColumn(
+        state = listState,
+        contentPadding = PaddingValues(top = 12.dp, bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = modifier.fillMaxSize()
     ) {
-        Column(modifier = Modifier.fillMaxSize().padding(14.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+        item(key = "probes_header") {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+                modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Radar,
-                        contentDescription = null,
-                        tint = AmberConnecting,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "实时探测与分流记录",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                if (records.isNotEmpty()) {
-                    TextButton(
-                        onClick = onClearProbeCache,
-                        modifier = Modifier.minimumInteractiveComponentSize()
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
                     ) {
-                        Text("清空")
+                        Icon(
+                            imageVector = Icons.Rounded.Radar,
+                            contentDescription = null,
+                            tint = AmberConnecting,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "实时探测与分流记录",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (records.isNotEmpty()) {
+                        TextButton(
+                            onClick = onClearProbeCache,
+                            modifier = Modifier.minimumInteractiveComponentSize()
+                        ) {
+                            Text("清空")
+                        }
                     }
                 }
             }
+        }
 
-            Spacer(modifier = Modifier.height(6.dp))
-            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
-            Spacer(modifier = Modifier.height(8.dp))
-
-            if (records.isEmpty()) {
-                Box(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center
+        if (records.isEmpty()) {
+            item(key = "probes_empty") {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
                         text = "代理运行后将在此显示每个域名/IP 的首次探测结果，可一键固定为「远程」或「本地」规则",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(20.dp)
+                        modifier = Modifier.padding(24.dp)
                     )
                 }
-            } else {
-                LazyColumn(
-                    state = listState,
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
+            }
+        } else {
+            items(pagedRecords, key = { "${it.target}:${it.port}" }) { item ->
+                val outcomeColor = when (item.outcome) {
+                    RouteOutcome.RULE_PROXY,
+                    RouteOutcome.AUTO_PROXY -> EmeraldConnected
+                    RouteOutcome.RULE_DIRECT,
+                    RouteOutcome.AUTO_LOCAL -> IndigoAccent
+                    RouteOutcome.AUTO_FALLBACK_LOCAL -> CoralError
+                }
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    border = BorderStroke(1.dp, outcomeColor.copy(alpha = 0.3f)),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    items(pagedRecords, key = { "${it.target}:${it.port}" }) { item ->
-                        val outcomeColor = when (item.outcome) {
-                            RouteOutcome.RULE_PROXY,
-                            RouteOutcome.AUTO_PROXY -> EmeraldConnected
-                            RouteOutcome.RULE_DIRECT,
-                            RouteOutcome.AUTO_LOCAL -> IndigoAccent
-                            RouteOutcome.AUTO_FALLBACK_LOCAL -> CoralError
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f),
-                            modifier = Modifier.fillMaxWidth()
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column(modifier = Modifier.padding(10.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
+                            Text(
+                                text = "${item.target}:${item.port}",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "${timeFormatter.format(Date(item.updatedAtMillis))} · ${item.hitCount}次",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+
+                        if (item.target != item.resolvedIp) {
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = "解析 IP: ${item.resolvedIp}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.height(6.dp))
+
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Box(modifier = Modifier.padding(vertical = 4.dp)) {
+                                SummaryBadge(item.outcome.label, outcomeColor)
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                TextButton(
+                                    onClick = { onQuickSetRoute("${item.target}:${item.port}", RoutingRuleAction.PROXY) },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    modifier = Modifier.minimumInteractiveComponentSize()
                                 ) {
-                                    Text(
-                                        text = "${item.target}:${item.port}",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text(
-                                        text = "${timeFormatter.format(Date(item.updatedAtMillis))} · ${item.hitCount}次",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
+                                    Text("走远程", color = EmeraldConnected)
                                 }
-
-                                if (item.target != item.resolvedIp) {
-                                    Text(
-                                        text = "解析 IP: ${item.resolvedIp}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-
-                                Spacer(modifier = Modifier.height(6.dp))
-
-                                FlowRow(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                TextButton(
+                                    onClick = { onQuickSetRoute("${item.target}:${item.port}", RoutingRuleAction.DIRECT) },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    modifier = Modifier.minimumInteractiveComponentSize()
                                 ) {
-                                    Box(modifier = Modifier.padding(vertical = 4.dp)) {
-                                        SummaryBadge(item.outcome.label, outcomeColor)
-                                    }
-                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        TextButton(
-                                            onClick = { onQuickSetRoute("${item.target}:${item.port}", RoutingRuleAction.PROXY) },
-                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                            modifier = Modifier.minimumInteractiveComponentSize()
-                                        ) {
-                                            Text("走远程", color = EmeraldConnected)
-                                        }
-                                        TextButton(
-                                            onClick = { onQuickSetRoute("${item.target}:${item.port}", RoutingRuleAction.DIRECT) },
-                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                            modifier = Modifier.minimumInteractiveComponentSize()
-                                        ) {
-                                            Text("走本地", color = IndigoAccent)
-                                        }
-                                    }
+                                    Text("走本地", color = IndigoAccent)
                                 }
                             }
                         }
                     }
                 }
+            }
 
-                Spacer(modifier = Modifier.height(6.dp))
+            item(key = "probes_pagination") {
                 PaginationBar(
                     currentPage = safePage,
                     totalPages = totalPages,
