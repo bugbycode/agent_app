@@ -1,0 +1,6 @@
+{
+  "name": "NetRelay",
+  "description": "Android VpnService network proxy client supporting SOCKS5 and HTTP CONNECT tunnels for phones and tablets.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

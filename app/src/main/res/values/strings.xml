@@ -1,0 +1,14 @@
+<resources>
+    <string name="app_name">NetRelay</string>
+    <string name="vpn_notification_channel_name">代理隧道状态</string>
+    <string name="vpn_notification_channel_desc">显示当前 SOCKS5 / HTTP 代理连接状态与实时流量</string>
+    <string name="vpn_notification_title">NetRelay 代理运行中</string>
+    <string name="vpn_notification_stop">断开代理</string>
+    <string name="nav_dashboard">代理</string>
+    <string name="nav_servers">节点</string>
+    <string name="nav_logs">日志与规则</string>
+    <string name="status_connected">已接管设备流量</string>
+    <string name="status_connecting">正在握手连接…</string>
+    <string name="status_disconnected">代理未启动</string>
+    <string name="status_error">连接异常</string>
+</resources>

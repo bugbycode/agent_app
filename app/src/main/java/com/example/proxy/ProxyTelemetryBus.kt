@@ -1,0 +1,147 @@
+package com.example.proxy
+
+import com.example.model.ConnectionStatus
+import com.example.model.LogLevel
+import com.example.model.ProxyLogEntry
+import com.example.model.ProxyProtocol
+import com.example.model.TrafficSnapshot
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+
+object ProxyTelemetryBus {
+    private const val MAX_LOG_ENTRIES = 250
+
+    private val _traffic = MutableStateFlow(TrafficSnapshot())
+    val traffic: StateFlow<TrafficSnapshot> = _traffic.asStateFlow()
+
+    private val _logs = MutableStateFlow<List<ProxyLogEntry>>(emptyList())
+    val logs: StateFlow<List<ProxyLogEntry>> = _logs.asStateFlow()
+
+    private val logSeq = AtomicLong(0L)
+    private val bytesUpTotal = AtomicLong(0L)
+    private val bytesDownTotal = AtomicLong(0L)
+    private val totalConnections = AtomicLong(0L)
+    private val dnsQueries = AtomicLong(0L)
+    private val activeSessions = AtomicInteger(0)
+
+    private var lastSampleUp = 0L
+    private var lastSampleDown = 0L
+    private var lastSampleTimeMs = System.currentTimeMillis()
+
+    fun setConnecting(serverName: String, endpoint: String, protocol: ProxyProtocol) {
+        bytesUpTotal.set(0L)
+        bytesDownTotal.set(0L)
+        totalConnections.set(0L)
+        dnsQueries.set(0L)
+        activeSessions.set(0)
+        lastSampleUp = 0L
+        lastSampleDown = 0L
+        lastSampleTimeMs = System.currentTimeMillis()
+        _traffic.value = TrafficSnapshot(
+            status = ConnectionStatus.CONNECTING,
+            activeServerName = serverName,
+            activeEndpoint = endpoint,
+            activeProtocol = protocol
+        )
+    }
+
+    fun setConnected(serverName: String, endpoint: String, protocol: ProxyProtocol) {
+        _traffic.update {
+            it.copy(
+                status = ConnectionStatus.CONNECTED,
+                activeServerName = serverName,
+                activeEndpoint = endpoint,
+                activeProtocol = protocol,
+                connectedSinceMillis = it.connectedSinceMillis ?: System.currentTimeMillis(),
+                errorMessage = null
+            )
+        }
+    }
+
+    fun setDisconnected(errorMessage: String? = null) {
+        activeSessions.set(0)
+        _traffic.update {
+            it.copy(
+                status = if (errorMessage != null) ConnectionStatus.ERROR else ConnectionStatus.DISCONNECTED,
+                uploadBytesPerSec = 0L,
+                downloadBytesPerSec = 0L,
+                activeTcpSessions = 0,
+                connectedSinceMillis = null,
+                errorMessage = errorMessage
+            )
+        }
+    }
+
+    fun addBytesUp(delta: Long) {
+        if (delta > 0) bytesUpTotal.addAndGet(delta)
+    }
+
+    fun addBytesDown(delta: Long) {
+        if (delta > 0) bytesDownTotal.addAndGet(delta)
+    }
+
+    fun onTcpSessionOpened(): Int {
+        totalConnections.incrementAndGet()
+        return activeSessions.incrementAndGet()
+    }
+
+    fun onTcpSessionClosed() {
+        val current = activeSessions.decrementAndGet()
+        if (current < 0) activeSessions.set(0)
+    }
+
+    fun onDnsQueryHandled() {
+        dnsQueries.incrementAndGet()
+    }
+
+    fun publishRateTick() {
+        val now = System.currentTimeMillis()
+        val elapsedMs = (now - lastSampleTimeMs).coerceAtLeast(250L)
+        val upNow = bytesUpTotal.get()
+        val downNow = bytesDownTotal.get()
+        val upRate = ((upNow - lastSampleUp).coerceAtLeast(0L) * 1000L) / elapsedMs
+        val downRate = ((downNow - lastSampleDown).coerceAtLeast(0L) * 1000L) / elapsedMs
+
+        lastSampleUp = upNow
+        lastSampleDown = downNow
+        lastSampleTimeMs = now
+
+        _traffic.update {
+            it.copy(
+                bytesUp = upNow,
+                bytesDown = downNow,
+                uploadBytesPerSec = upRate,
+                downloadBytesPerSec = downRate,
+                activeTcpSessions = activeSessions.get().coerceAtLeast(0),
+                totalConnectionsHandled = totalConnections.get(),
+                dnsQueriesHandled = dnsQueries.get()
+            )
+        }
+    }
+
+    fun log(level: LogLevel, tag: String, message: String) {
+        val entry = ProxyLogEntry(
+            id = logSeq.incrementAndGet(),
+            timestampMillis = System.currentTimeMillis(),
+            level = level,
+            tag = tag,
+            message = message
+        )
+        _logs.update { current ->
+            val updated = current + entry
+            if (updated.size > MAX_LOG_ENTRIES) {
+                updated.takeLast(MAX_LOG_ENTRIES)
+            } else {
+                updated
+            }
+        }
+    }
+
+    fun clearLogs() {
+        _logs.value = emptyList()
+    }
+}
