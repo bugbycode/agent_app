@@ -390,7 +390,7 @@ private fun TelemetryGrid(state: ProxyUiState) {
             TelemetryMetricCard(
                 title = "DNS 查询转发",
                 primaryValue = "${traffic.dnsQueriesHandled} 次",
-                secondaryValue = "DNS ${state.settings.dnsServerIp}",
+                secondaryValue = "DNS ${traffic.activeDnsSummary}",
                 icon = Icons.Rounded.Dns,
                 accentColor = AmberConnecting,
                 modifier = Modifier.weight(1f)

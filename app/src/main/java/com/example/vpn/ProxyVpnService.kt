@@ -7,6 +7,11 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -31,6 +36,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.net.Inet4Address
 
 class ProxyVpnService : VpnService() {
 
@@ -46,6 +52,7 @@ class ProxyVpnService : VpnService() {
     private var packetEngine: TunPacketEngine? = null
     private var notificationJob: Job? = null
     private var routingObserverJob: Job? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -94,12 +101,21 @@ class ProxyVpnService : VpnService() {
                 "正在启动代理隧道: ${profile.name} (${profile.protocol.displayName} @ ${profile.endpoint})"
             )
 
+            val detectedLocalDns = resolveUnderlyingIpv4DnsServers()
+
             val builder = Builder()
                 .setSession("NetRelay - ${profile.name}")
                 .setMtu(settings.mtu)
                 .addAddress("10.0.0.2", 32)
                 .addRoute("0.0.0.0", 0)
-                .addDnsServer(settings.dnsServerIp)
+
+            if (detectedLocalDns.isNotEmpty()) {
+                detectedLocalDns.forEach { dnsIp ->
+                    runCatching { builder.addDnsServer(dnsIp) }
+                }
+            } else {
+                builder.addDnsServer("223.5.5.5")
+            }
 
             // Capture IPv6 as well so dual-stack Wi-Fi/5G apps cannot bypass VPN via IPv6
             runCatching {
@@ -125,6 +141,7 @@ class ProxyVpnService : VpnService() {
                 profile = profile,
                 settings = settings,
                 initialRules = initialRules,
+                initialLocalDnsServers = detectedLocalDns,
                 selfDisallowed = selfDisallowed,
                 onAutoRouteResolved = { pattern, action, note ->
                     repository.saveAutoDetectedRule(pattern, action, note)
@@ -132,6 +149,7 @@ class ProxyVpnService : VpnService() {
             )
             packetEngine = engine
             engine.start()
+            registerUnderlyingDnsCallback(engine)
             engine.warmUp()
 
             routingObserverJob?.cancel()
@@ -235,7 +253,64 @@ class ProxyVpnService : VpnService() {
         }
     }
 
+    private fun resolveUnderlyingIpv4DnsServers(): List<String> {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return emptyList()
+        val result = LinkedHashSet<String>()
+
+        fun collectFromNetwork(network: Network?) {
+            if (network == null) return
+            val caps = cm.getNetworkCapabilities(network) ?: return
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
+            val linkProps = cm.getLinkProperties(network) ?: return
+            for (addr in linkProps.dnsServers) {
+                if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isAnyLocalAddress) {
+                    val host = addr.hostAddress
+                    if (!host.isNullOrBlank() && host != "10.0.0.2") {
+                        result.add(host)
+                    }
+                }
+            }
+        }
+
+        collectFromNetwork(cm.activeNetwork)
+        @Suppress("DEPRECATION")
+        cm.allNetworks.forEach { collectFromNetwork(it) }
+        return result.toList()
+    }
+
+    private fun registerUnderlyingDnsCallback(engine: TunPacketEngine) {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        networkCallback?.let { old ->
+            runCatching { cm.unregisterNetworkCallback(old) }
+        }
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                engine.updateLocalDnsServers(resolveUnderlyingIpv4DnsServers())
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                engine.updateLocalDnsServers(resolveUnderlyingIpv4DnsServers())
+            }
+
+            override fun onLost(network: Network) {
+                engine.updateLocalDnsServers(resolveUnderlyingIpv4DnsServers())
+            }
+        }
+        networkCallback = callback
+        val request = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        runCatching { cm.registerNetworkCallback(request, callback) }
+    }
+
     private fun stopTunnelResourcesOnly() {
+        networkCallback?.let { cb ->
+            val cm = getSystemService(ConnectivityManager::class.java)
+            runCatching { cm?.unregisterNetworkCallback(cb) }
+        }
+        networkCallback = null
         routingObserverJob?.cancel()
         routingObserverJob = null
         notificationJob?.cancel()

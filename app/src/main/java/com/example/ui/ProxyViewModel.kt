@@ -9,7 +9,6 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.ProxyConfigRepository
 import com.example.model.ConnectionStatus
 import com.example.model.DefaultRoutingMode
-import com.example.model.DnsForwardMode
 import com.example.model.LogLevel
 import com.example.model.ProxyLogEntry
 import com.example.model.ProxyProtocol
@@ -258,18 +257,6 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
     fun setBypassLan(enabled: Boolean) {
         viewModelScope.launch {
             repository.updateSettings { it.copy(bypassLan = enabled) }
-        }
-    }
-
-    fun setDnsForwardMode(mode: DnsForwardMode) {
-        viewModelScope.launch {
-            repository.updateSettings { it.copy(dnsForwardMode = mode) }
-        }
-    }
-
-    fun setDnsServerIp(ip: String) {
-        viewModelScope.launch {
-            repository.updateSettings { it.copy(dnsServerIp = ip.trim().ifBlank { "8.8.8.8" }) }
         }
     }
 

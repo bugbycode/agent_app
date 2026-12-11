@@ -313,8 +313,6 @@ fun NetRelayApp(viewModel: ProxyViewModel = viewModel()) {
                                 onAutoConnectChanged = viewModel::setAutoConnectOnLaunch,
                                 onAutoStartOnBootChanged = viewModel::setAutoStartOnBoot,
                                 onBypassLanChanged = viewModel::setBypassLan,
-                                onDnsModeChanged = viewModel::setDnsForwardMode,
-                                onDnsServerIpChanged = viewModel::setDnsServerIp,
                                 onMtuChanged = viewModel::setMtu,
                                 onClearLogs = viewModel::clearLogs
                             )

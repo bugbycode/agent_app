@@ -3,7 +3,6 @@ package com.example.vpn.engine
 import android.net.VpnService
 import android.os.ParcelFileDescriptor
 import com.example.model.DefaultRoutingMode
-import com.example.model.DnsForwardMode
 import com.example.model.LogLevel
 import com.example.model.ProxyServerProfile
 import com.example.model.ProxySettings
@@ -68,6 +67,7 @@ class TunPacketEngine(
     private val profile: ProxyServerProfile,
     settings: ProxySettings,
     initialRules: List<RoutingRule> = emptyList(),
+    initialLocalDnsServers: List<String> = emptyList(),
     private val selfDisallowed: Boolean = false,
     private val onAutoRouteResolved: (suspend (pattern: String, action: RoutingRuleAction, note: String) -> Unit)? = null
 ) {
@@ -102,6 +102,9 @@ class TunPacketEngine(
 
     @Volatile
     private var currentRules: List<RoutingRule> = initialRules
+
+    @Volatile
+    private var localNicDnsServers: List<String> = initialLocalDnsServers.distinct()
 
     private val firstTcpLogged = AtomicBoolean(false)
     private val firstDnsLogged = AtomicBoolean(false)
@@ -149,6 +152,21 @@ class TunPacketEngine(
         }
     }
 
+    fun updateLocalDnsServers(servers: List<String>) {
+        val cleaned = servers.distinct()
+        val previous = localNicDnsServers
+        localNicDnsServers = cleaned
+        val summary = formatDnsSummary(cleaned)
+        ProxyTelemetryBus.setActiveDnsSummary(summary)
+        if (cleaned != previous && cleaned.isNotEmpty()) {
+            ProxyTelemetryBus.log(LogLevel.INFO, "DNS", "检测到本地网卡 DNS 更新 -> $summary")
+        }
+    }
+
+    private fun formatDnsSummary(servers: List<String>): String {
+        return if (servers.isEmpty()) "系统默认 (223.5.5.5)" else servers.joinToString(", ")
+    }
+
     suspend fun warmUp() {
         proxyClient.connectIfNeeded { protectSocket(it) }
     }
@@ -183,10 +201,12 @@ class TunPacketEngine(
     fun start() {
         if (!running.compareAndSet(false, true)) return
 
+        val dnsSummary = formatDnsSummary(localNicDnsServers)
+        ProxyTelemetryBus.setActiveDnsSummary(dnsSummary)
         ProxyTelemetryBus.log(
             LogLevel.INFO,
             "ENGINE",
-            "TUN 引擎启动 -> ${profile.protocol.displayName} ${profile.endpoint}, MTU=${currentSettings.mtu}, DNS=${currentSettings.dnsServerIp}, 默认分流=${currentSettings.defaultRoutingMode.label}"
+            "TUN 引擎启动 -> ${profile.protocol.displayName} ${profile.endpoint}, MTU=${currentSettings.mtu}, 本地DNS=$dnsSummary, 默认分流=${currentSettings.defaultRoutingMode.label}"
         )
 
         val inputStream = FileInputStream(tunFd.fileDescriptor)
@@ -362,6 +382,7 @@ class TunPacketEngine(
         val targetDnsIp = IpPacketCodec.ipIntToString(dstIp)
         val activeSettings = currentSettings
         val activeRules = currentRules
+        val localCandidates = buildLocalDnsCandidateList(targetDnsIp)
         var queryDomain: String? = null
 
         try {
@@ -377,25 +398,24 @@ class TunPacketEngine(
             } else {
                 null
             }
-            val responseBytes = when {
-                domainRuleDecision == RoutingRuleAction.DIRECT -> {
-                    runCatching { queryDnsDirectUdp(targetDnsIp, dnsPayload) }.getOrNull()
-                        ?: if (activeSettings.dnsForwardMode == DnsForwardMode.PROXY_TCP) {
-                            queryDnsOverProxyTcp(targetDnsIp, dnsPayload)
-                        } else null
-                }
-                domainRuleDecision == RoutingRuleAction.PROXY -> {
-                    queryDnsOverProxyTcp(targetDnsIp, dnsPayload)
-                }
-                activeSettings.dnsForwardMode == DnsForwardMode.PROXY_TCP -> {
-                    runCatching { queryDnsOverProxyTcp(targetDnsIp, dnsPayload) }.getOrNull()
-                        ?: queryDnsDirectUdp(targetDnsIp, dnsPayload)
-                }
-                else -> {
-                    runCatching { queryDnsDirectUdp(targetDnsIp, dnsPayload) }.getOrNull()
-                        ?: queryDnsOverProxyTcp(targetDnsIp, dnsPayload)
-                }
+
+            // Always try local physical NIC DNS first; fall back to proxy TCP DNS only on failure,
+            // loopback hijack, SERVFAIL/REFUSED, or non-zero RCODE for explicit PROXY rules.
+            val localResponse = queryFirstLocalDns(localCandidates, dnsPayload)
+            val localRcode = localResponse?.let { DnsPacketParser.extractResponseCode(it) }
+            val localUsable = localResponse != null &&
+                !DnsPacketParser.isHijackedLoopbackResponse(localResponse) &&
+                localRcode != 2 &&
+                localRcode != 5 &&
+                !(domainRuleDecision == RoutingRuleAction.PROXY && localRcode != 0)
+
+            val responseBytes = if (localUsable) {
+                localResponse
+            } else {
+                val proxyDnsIp = resolveFallbackProxyDnsIp(targetDnsIp)
+                runCatching { queryDnsOverProxyTcp(proxyDnsIp, dnsPayload) }.getOrNull() ?: localResponse
             }
+
             if (responseBytes != null && responseBytes.isNotEmpty()) {
                 DnsPacketParser.extractARecordIps(responseBytes)?.let { (domain, ips) ->
                     recordDnsMapping(domain, ips)
@@ -412,19 +432,53 @@ class TunPacketEngine(
                 sendToTun(responsePacket)
             }
         } catch (t: Throwable) {
-            val hint = if (activeSettings.dnsForwardMode == DnsForwardMode.PROXY_TCP &&
-                (targetDnsIp == "8.8.8.8" || targetDnsIp == "1.1.1.1")
-            ) {
-                "（若服务端在中国大陆，请在设置中改用 223.5.5.5 或直连保护 DNS）"
-            } else {
-                ""
-            }
             ProxyTelemetryBus.log(
                 LogLevel.WARN,
                 "DNS",
-                "DNS 查询失败 ($targetDnsIp${queryDomain?.let { " / $it" } ?: ""}): ${t.message}$hint"
+                "DNS 查询失败 ($targetDnsIp${queryDomain?.let { " / $it" } ?: ""}): ${t.message}"
             )
         }
+    }
+
+    private fun buildLocalDnsCandidateList(targetDnsIp: String): List<String> {
+        val candidates = LinkedHashSet<String>()
+        for (nicDns in localNicDnsServers) {
+            if (isUsableDnsIp(nicDns)) {
+                candidates.add(nicDns)
+            }
+        }
+        if (isUsableDnsIp(targetDnsIp)) {
+            candidates.add(targetDnsIp)
+        }
+        if (candidates.isEmpty()) {
+            candidates.add("223.5.5.5")
+            candidates.add("114.114.114.114")
+        }
+        return candidates.toList()
+    }
+
+    private fun isUsableDnsIp(ip: String): Boolean {
+        if (ip.isBlank() || ip == "10.0.0.2" || ip == "0.0.0.0" || ip.startsWith("127.")) return false
+        return true
+    }
+
+    private fun resolveFallbackProxyDnsIp(targetDnsIp: String): String {
+        val parsed = runCatching { IpPacketCodec.ipStringToInt(targetDnsIp) }.getOrNull()
+        return if (parsed != null && !IpPacketCodec.isPrivateOrReservedIp(parsed)) {
+            targetDnsIp
+        } else {
+            "223.5.5.5"
+        }
+    }
+
+    private fun queryFirstLocalDns(candidates: List<String>, dnsPayload: ByteArray): ByteArray? {
+        for (dnsIp in candidates) {
+            val resp = runCatching { queryDnsDirectUdp(dnsIp, dnsPayload) }.getOrNull()
+            if (resp != null && resp.isNotEmpty()) {
+                return resp
+            }
+        }
+        return null
     }
 
     private fun recordDnsMapping(domain: String, ips: List<Int>) {
@@ -480,7 +534,7 @@ class TunPacketEngine(
             }
             RoutingRuleAction.PROXY -> {
                 val stream = proxyClient.openStream(
-                    targetHost = dstHost,
+                    targetHost = targetLabel,
                     targetPort = dstPort,
                     socketProtector = { protectSocket(it) }
                 )
@@ -544,10 +598,10 @@ class TunPacketEngine(
 
             val localReason = (localProbe as LocalProbeOutcome.Unreachable).reason
 
-            // Step 2: Local unreachable -> try remote proxy server
+            // Step 2: Local unreachable -> try remote proxy server (prefer domain name so server resolves cleanly)
             val remoteAttempt = runCatching {
                 proxyClient.openStream(
-                    targetHost = dstHost,
+                    targetHost = targetLabel,
                     targetPort = dstPort,
                     socketProtector = { protectSocket(it) }
                 )
@@ -786,7 +840,7 @@ class TunPacketEngine(
             }
             ProbeDecision.REMOTE_PROXY -> {
                 val stream = proxyClient.openStream(
-                    targetHost = dstHost,
+                    targetHost = targetLabel,
                     targetPort = dstPort,
                     socketProtector = { protectSocket(it) }
                 )
@@ -839,7 +893,7 @@ class TunPacketEngine(
         val socket = DatagramSocket()
         return socket.use { ds ->
             if (!protectDatagram(ds)) return null
-            ds.soTimeout = 4000
+            ds.soTimeout = 2000
             val addr = InetAddress.getByName(dnsIp)
             ds.send(DatagramPacket(query, query.size, addr, 53))
             val recvBuf = ByteArray(1500)

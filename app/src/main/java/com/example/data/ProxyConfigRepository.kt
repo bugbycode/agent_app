@@ -11,7 +11,6 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.model.DefaultRoutingMode
-import com.example.model.DnsForwardMode
 import com.example.model.ProxyProtocol
 import com.example.model.ProxyServerProfile
 import com.example.model.ProxySettings
@@ -36,8 +35,6 @@ class ProxyConfigRepository(private val context: Context) {
         val ACTIVE_SERVER_ID = stringPreferencesKey("active_server_id")
         val AUTO_CONNECT_ON_LAUNCH = booleanPreferencesKey("auto_connect_on_launch")
         val AUTO_START_ON_BOOT = booleanPreferencesKey("auto_start_on_boot")
-        val DNS_FORWARD_MODE = stringPreferencesKey("dns_forward_mode")
-        val DNS_SERVER_IP = stringPreferencesKey("dns_server_ip")
         val BYPASS_LAN = booleanPreferencesKey("bypass_lan")
         val MTU = intPreferencesKey("mtu")
         val DEFAULT_ROUTING_MODE = stringPreferencesKey("default_routing_mode")
@@ -66,10 +63,6 @@ class ProxyConfigRepository(private val context: Context) {
         ProxySettings(
             autoConnectOnLaunch = prefs[Keys.AUTO_CONNECT_ON_LAUNCH] ?: true,
             autoStartOnBoot = prefs[Keys.AUTO_START_ON_BOOT] ?: false,
-            dnsForwardMode = prefs[Keys.DNS_FORWARD_MODE]?.let { name ->
-                DnsForwardMode.entries.firstOrNull { it.name == name }
-            } ?: DnsForwardMode.PROXY_TCP,
-            dnsServerIp = prefs[Keys.DNS_SERVER_IP]?.takeIf { it.isNotBlank() } ?: "8.8.8.8",
             bypassLan = prefs[Keys.BYPASS_LAN] ?: false,
             mtu = (prefs[Keys.MTU] ?: 1500).coerceIn(1280, 1500),
             defaultRoutingMode = prefs[Keys.DEFAULT_ROUTING_MODE]?.let { name ->
@@ -299,10 +292,6 @@ class ProxyConfigRepository(private val context: Context) {
             val current = ProxySettings(
                 autoConnectOnLaunch = prefs[Keys.AUTO_CONNECT_ON_LAUNCH] ?: true,
                 autoStartOnBoot = prefs[Keys.AUTO_START_ON_BOOT] ?: false,
-                dnsForwardMode = prefs[Keys.DNS_FORWARD_MODE]?.let { name ->
-                    DnsForwardMode.entries.firstOrNull { it.name == name }
-                } ?: DnsForwardMode.PROXY_TCP,
-                dnsServerIp = prefs[Keys.DNS_SERVER_IP]?.takeIf { it.isNotBlank() } ?: "8.8.8.8",
                 bypassLan = prefs[Keys.BYPASS_LAN] ?: false,
                 mtu = (prefs[Keys.MTU] ?: 1500).coerceIn(1280, 1500),
                 defaultRoutingMode = prefs[Keys.DEFAULT_ROUTING_MODE]?.let { name ->
@@ -312,8 +301,6 @@ class ProxyConfigRepository(private val context: Context) {
             val next = transform(current)
             prefs[Keys.AUTO_CONNECT_ON_LAUNCH] = next.autoConnectOnLaunch
             prefs[Keys.AUTO_START_ON_BOOT] = next.autoStartOnBoot
-            prefs[Keys.DNS_FORWARD_MODE] = next.dnsForwardMode.name
-            prefs[Keys.DNS_SERVER_IP] = next.dnsServerIp.trim().ifBlank { "8.8.8.8" }
             prefs[Keys.BYPASS_LAN] = next.bypassLan
             prefs[Keys.MTU] = next.mtu.coerceIn(1280, 1500)
             prefs[Keys.DEFAULT_ROUTING_MODE] = next.defaultRoutingMode.name

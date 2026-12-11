@@ -356,6 +356,16 @@ class ProxyProtocolUnitTest {
         requireNotNull(parsed)
         assertEquals("example.com", parsed.first)
         assertEquals(listOf(IpPacketCodec.ipStringToInt("93.184.216.34")), parsed.second)
+        assertEquals(0, DnsPacketParser.extractResponseCode(dnsResp))
+        assertFalse(DnsPacketParser.isHijackedLoopbackResponse(dnsResp))
+
+        // Hijacked 127.0.0.1 answer for example.com should be flagged
+        val hijacked = dnsResp.copyOf()
+        hijacked[hijacked.size - 4] = 127
+        hijacked[hijacked.size - 3] = 0
+        hijacked[hijacked.size - 2] = 0
+        hijacked[hijacked.size - 1] = 1
+        assertTrue(DnsPacketParser.isHijackedLoopbackResponse(hijacked))
     }
 
     @Test

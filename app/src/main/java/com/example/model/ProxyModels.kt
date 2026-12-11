@@ -6,11 +6,6 @@ enum class ProxyProtocol(val displayName: String, val defaultPort: Int) {
     HTTP_CONNECT("HTTP / HTTPS", 8080)
 }
 
-enum class DnsForwardMode(val label: String, val description: String) {
-    PROXY_TCP("代理 TCP DNS（防泄漏，推荐）", "通过代理隧道发送 TCP DNS 查询，兼容 mTLS / SOCKS5 / HTTP 服务端"),
-    DIRECT_PROTECTED("直连保护 DNS", "绕过隧道直连 DNS 服务器，适合本地调试")
-}
-
 enum class ConnectionStatus {
     DISCONNECTED,
     CONNECTING,
@@ -102,8 +97,6 @@ data class RouteTraceRecord(
 data class ProxySettings(
     val autoConnectOnLaunch: Boolean = true,
     val autoStartOnBoot: Boolean = false,
-    val dnsForwardMode: DnsForwardMode = DnsForwardMode.PROXY_TCP,
-    val dnsServerIp: String = "8.8.8.8",
     val bypassLan: Boolean = false,
     val mtu: Int = 1500,
     val defaultRoutingMode: DefaultRoutingMode = DefaultRoutingMode.AUTO_PROBE_LOCAL_FIRST
@@ -114,6 +107,7 @@ data class TrafficSnapshot(
     val activeServerName: String = "",
     val activeEndpoint: String = "",
     val activeProtocol: ProxyProtocol? = null,
+    val activeDnsSummary: String = "本地网卡默认",
     val bytesUp: Long = 0L,
     val bytesDown: Long = 0L,
     val uploadBytesPerSec: Long = 0L,

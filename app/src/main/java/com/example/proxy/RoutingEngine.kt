@@ -227,6 +227,21 @@ object DnsPacketParser {
         return parsed.first.lowercase().ifBlank { null }
     }
 
+    fun extractResponseCode(dnsPayload: ByteArray): Int? {
+        if (dnsPayload.size < 12) return null
+        return dnsPayload[3].toInt() and 0x0F
+    }
+
+    fun isHijackedLoopbackResponse(dnsPayload: ByteArray): Boolean {
+        val parsed = extractARecordIps(dnsPayload) ?: return false
+        val (domain, ips) = parsed
+        if (domain == "localhost" || domain.endsWith(".localhost")) return false
+        return ips.isNotEmpty() && ips.all { ip ->
+            val b0 = (ip ushr 24) and 0xFF
+            ip == 0 || b0 == 127
+        }
+    }
+
     fun extractARecordIps(dnsPayload: ByteArray): Pair<String, List<Int>>? {
         if (dnsPayload.size < 12) return null
         val qdCount = ((dnsPayload[4].toInt() and 0xFF) shl 8) or (dnsPayload[5].toInt() and 0xFF)

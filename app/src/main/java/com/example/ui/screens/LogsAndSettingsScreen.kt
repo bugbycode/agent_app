@@ -49,7 +49,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import com.example.model.DnsForwardMode
 import com.example.model.LogLevel
 import com.example.model.ProxyLogEntry
 import com.example.ui.ProxyUiState
@@ -74,8 +73,6 @@ fun LogsAndSettingsScreen(
     onAutoConnectChanged: (Boolean) -> Unit,
     onAutoStartOnBootChanged: (Boolean) -> Unit,
     onBypassLanChanged: (Boolean) -> Unit,
-    onDnsModeChanged: (DnsForwardMode) -> Unit,
-    onDnsServerIpChanged: (String) -> Unit,
     onMtuChanged: (Int) -> Unit,
     onClearLogs: () -> Unit,
     modifier: Modifier = Modifier
@@ -92,8 +89,6 @@ fun LogsAndSettingsScreen(
                 onAutoConnectChanged = onAutoConnectChanged,
                 onAutoStartOnBootChanged = onAutoStartOnBootChanged,
                 onBypassLanChanged = onBypassLanChanged,
-                onDnsModeChanged = onDnsModeChanged,
-                onDnsServerIpChanged = onDnsServerIpChanged,
                 onMtuChanged = onMtuChanged,
                 modifier = Modifier
                     .weight(0.45f)
@@ -142,8 +137,6 @@ fun LogsAndSettingsScreen(
                     onAutoConnectChanged = onAutoConnectChanged,
                     onAutoStartOnBootChanged = onAutoStartOnBootChanged,
                     onBypassLanChanged = onBypassLanChanged,
-                    onDnsModeChanged = onDnsModeChanged,
-                    onDnsServerIpChanged = onDnsServerIpChanged,
                     onMtuChanged = onMtuChanged,
                     modifier = Modifier
                         .fillMaxSize()
@@ -287,8 +280,6 @@ private fun SettingsPane(
     onAutoConnectChanged: (Boolean) -> Unit,
     onAutoStartOnBootChanged: (Boolean) -> Unit,
     onBypassLanChanged: (Boolean) -> Unit,
-    onDnsModeChanged: (DnsForwardMode) -> Unit,
-    onDnsServerIpChanged: (String) -> Unit,
     onMtuChanged: (Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -354,50 +345,20 @@ private fun SettingsPane(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Rounded.Dns, contentDescription = null, tint = AmberConnecting)
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("DNS 与 TUN 参数", style = MaterialTheme.typography.titleMedium)
-                }
-
-                DnsForwardMode.entries.forEach { mode ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onDnsModeChanged(mode) }
-                            .padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        RadioButton(
-                            selected = settings.dnsForwardMode == mode,
-                            onClick = { onDnsModeChanged(mode) }
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Column {
-                            Text(mode.label, style = MaterialTheme.typography.bodyLarge)
-                            Text(
-                                mode.description,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
+                    Text("TUN 网络参数", style = MaterialTheme.typography.titleMedium)
                 }
 
                 Text(
-                    text = "上游 DNS 服务器",
-                    style = MaterialTheme.typography.labelLarge,
+                    text = "DNS 解析默认直接使用当前物理网卡（Wi-Fi / 蜂窝网络）获取到的默认 DNS；仅当本地 DNS 不可用或异常时自动回落服务端解析。",
+                    style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    listOf("223.5.5.5", "114.114.114.114", "8.8.8.8", "1.1.1.1").forEach { dns ->
-                        FilterChip(
-                            selected = settings.dnsServerIp == dns,
-                            onClick = { onDnsServerIpChanged(dns) },
-                            label = { Text(dns) }
-                        )
-                    }
-                }
+
+                Text(
+                    text = "当前 DNS：${state.traffic.activeDnsSummary}",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = ElectricCyan
+                )
 
                 Text(
                     text = "TUN MTU 帧大小",

@@ -75,6 +75,7 @@ object ProxyTelemetryBus {
         _traffic.update {
             it.copy(
                 status = if (errorMessage != null) ConnectionStatus.ERROR else ConnectionStatus.DISCONNECTED,
+                activeDnsSummary = "本地网卡默认",
                 uploadBytesPerSec = 0L,
                 downloadBytesPerSec = 0L,
                 activeTcpSessions = 0,
@@ -82,6 +83,11 @@ object ProxyTelemetryBus {
                 errorMessage = errorMessage
             )
         }
+    }
+
+    fun setActiveDnsSummary(summary: String) {
+        val clean = summary.trim().ifBlank { "本地网卡默认" }
+        _traffic.update { it.copy(activeDnsSummary = clean) }
     }
 
     fun addBytesUp(delta: Long) {
