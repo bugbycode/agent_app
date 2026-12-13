@@ -1,7 +1,7 @@
 package com.example.model
 
 enum class ProxyProtocol(val displayName: String, val defaultPort: Int) {
-    MTLS_MUX("Netty mTLS 隧道", 8443),
+    MTLS_MUX("mTLS 加密隧道", 8443),
     SOCKS5("SOCKS5", 1080),
     HTTP_CONNECT("HTTP / HTTPS", 8080)
 }

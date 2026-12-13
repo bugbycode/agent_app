@@ -135,7 +135,7 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
             viewModelScope.launch {
                 val fromDisk = repository.getActiveServer()
                 if (fromDisk == null) {
-                    _events.emit(VpnUiEvent.ShowMessage("请先添加并配置 Netty 服务端节点"))
+                    _events.emit(VpnUiEvent.ShowMessage("请先添加并配置代理服务端节点"))
                     _events.emit(VpnUiEvent.OpenServerEditorForSetup)
                 } else {
                     prepareAndStartVpn()
@@ -148,7 +148,7 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         if (active.protocol == ProxyProtocol.MTLS_MUX && !active.hasClientCertificate) {
-            _events.tryEmit(VpnUiEvent.ShowMessage("Netty mTLS 节点需要先导入客户端证书 (.p12 / .bks)"))
+            _events.tryEmit(VpnUiEvent.ShowMessage("mTLS 加密隧道节点需要先导入客户端证书 (.p12 / .bks)"))
             _events.tryEmit(VpnUiEvent.OpenServerEditorForSetup)
             return
         }

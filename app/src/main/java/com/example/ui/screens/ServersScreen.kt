@@ -137,7 +137,7 @@ fun ServersScreen(
                         )
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            text = "支持对接您的 Netty mTLS 双向认证服务端（导入 .p12 / .bks 证书即可多路复用转发全机流量），也兼容 SOCKS5 与 HTTP 代理。",
+                            text = "支持对接 mTLS 双向认证加密服务端（导入 .p12 / .bks 证书即可多路复用转发全机流量），也兼容 SOCKS5 与 HTTP 代理。",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -148,7 +148,7 @@ fun ServersScreen(
                         ) {
                             Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("添加 Netty 代理节点")
+                            Text("添加代理节点")
                         }
                     }
                 }
@@ -383,7 +383,7 @@ fun ServerEditorDialog(
 ) {
     val scope = rememberCoroutineScope()
     var name by remember(initialProfile) {
-        mutableStateOf(initialProfile?.name ?: "Netty mTLS 代理服务")
+        mutableStateOf(initialProfile?.name ?: "mTLS 代理节点")
     }
     var protocol by remember(initialProfile) {
         mutableStateOf(initialProfile?.protocol ?: ProxyProtocol.MTLS_MUX)
@@ -806,7 +806,7 @@ private fun validateAndBuild(
         return null
     }
     if (protocol == ProxyProtocol.MTLS_MUX && clientCertPath.isBlank()) {
-        onError("Netty mTLS 隧道需要导入客户端证书 (.p12 / .pfx / .bks)")
+        onError("mTLS 加密隧道需要导入客户端证书 (.p12 / .pfx / .bks)")
         return null
     }
     return ProxyServerProfile(

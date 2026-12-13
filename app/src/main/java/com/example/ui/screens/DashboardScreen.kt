@@ -313,7 +313,7 @@ private fun HeroTunnelCard(
                     )
                 } else {
                     Text(
-                        text = "请添加 Windows Netty 代理节点开始使用",
+                        text = "请添加代理节点开始使用",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
