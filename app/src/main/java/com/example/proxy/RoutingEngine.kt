@@ -179,7 +179,13 @@ object RoutingRuleMatcher {
         }
 
         return when (defaultMode) {
-            DefaultRoutingMode.AUTO_PROBE_LOCAL_FIRST -> RoutingRuleAction.AUTO
+            DefaultRoutingMode.AUTO_PROBE_LOCAL_FIRST -> {
+                if (hasSameRootDomainProxyRule(domain, rules)) {
+                    RoutingRuleAction.PROXY
+                } else {
+                    RoutingRuleAction.AUTO
+                }
+            }
             DefaultRoutingMode.PROXY_ALL -> {
                 if (legacyBypassLan && ipInt != null && IpPacketCodec.isPrivateOrReservedIp(ipInt)) {
                     RoutingRuleAction.DIRECT
@@ -188,6 +194,57 @@ object RoutingRuleMatcher {
                 }
             }
             DefaultRoutingMode.DIRECT_ALL -> RoutingRuleAction.DIRECT
+        }
+    }
+
+    private val SECOND_LEVEL_PUBLIC_LABELS = setOf(
+        "com", "net", "org", "edu", "gov", "mil", "ac", "co", "ne", "or", "go", "ad", "me", "id", "biz", "info"
+    )
+
+    fun extractRootDomain(host: String?): String? {
+        val clean = host?.trim()?.lowercase()?.trimEnd('.') ?: return null
+        if (clean.isEmpty() || clean.contains('/') || clean.contains('*')) return null
+        if (parseIpv4OrNull(clean) != null) return null
+        val labels = clean.split('.')
+        if (labels.size < 2 || labels.any { it.isEmpty() }) return null
+        val last = labels.last()
+        if (last == "localhost") return null
+        return if (labels.size >= 3 && last.length == 2 && labels[labels.size - 2] in SECOND_LEVEL_PUBLIC_LABELS) {
+            labels.takeLast(3).joinToString(".")
+        } else {
+            labels.takeLast(2).joinToString(".")
+        }
+    }
+
+    fun extractRootDomainFromPattern(rawPattern: String): String? {
+        val (target, _) = splitTargetAndPort(normalizePattern(rawPattern))
+        if (target.isEmpty() || target.contains('/')) return null
+        val cleanHost = when {
+            target.startsWith("*.") -> target.removePrefix("*.")
+            target.startsWith(".") -> target.removePrefix(".")
+            else -> target
+        }
+        return extractRootDomain(cleanHost)
+    }
+
+    fun hasMatchingRule(
+        domain: String?,
+        ipInt: Int?,
+        rules: List<RoutingRule>,
+        port: Int? = null
+    ): Boolean {
+        return rules.any { it.enabled && matches(it.pattern, domain, ipInt, port) }
+    }
+
+    private fun hasSameRootDomainProxyRule(
+        domain: String?,
+        rules: List<RoutingRule>
+    ): Boolean {
+        val root = extractRootDomain(domain) ?: return false
+        return rules.any { rule ->
+            rule.enabled &&
+                rule.action == RoutingRuleAction.PROXY &&
+                extractRootDomainFromPattern(rule.pattern) == root
         }
     }
 

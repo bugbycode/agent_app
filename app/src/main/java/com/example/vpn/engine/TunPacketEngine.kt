@@ -114,6 +114,13 @@ class TunPacketEngine(
     private val tunWriteChannel = Channel<ByteArray>(capacity = 512)
     private val tcpSessions = ConcurrentHashMap<FlowKey, TcpFlowSession>()
     private val probeCache = ConcurrentHashMap<String, ProbeDecision>()
+    private val probedProxyRootDomains = ConcurrentHashMap<String, Boolean>().apply {
+        for (rule in initialRules) {
+            if (rule.enabled && rule.action == RoutingRuleAction.PROXY) {
+                RoutingRuleMatcher.extractRootDomainFromPattern(rule.pattern)?.let { put(it, true) }
+            }
+        }
+    }
     private val inflightProbes = ConcurrentHashMap<String, CompletableDeferred<ProbeDecision>>()
     private val seenCacheEpoch = AtomicLong(ProxyTelemetryBus.probeCacheEpoch.get())
 
@@ -129,6 +136,17 @@ class TunPacketEngine(
         val oldRules = currentRules
         currentSettings = newSettings
         currentRules = newRules
+
+        val latestRoots = HashSet<String>()
+        for (rule in newRules) {
+            if (rule.enabled && rule.action == RoutingRuleAction.PROXY) {
+                RoutingRuleMatcher.extractRootDomainFromPattern(rule.pattern)?.let { latestRoots.add(it) }
+            }
+        }
+        probedProxyRootDomains.keys.retainAll(latestRoots)
+        for (root in latestRoots) {
+            probedProxyRootDomains[root] = true
+        }
 
         if (modeChanged) {
             probeCache.clear()
@@ -521,7 +539,7 @@ class TunPacketEngine(
         val activeSettings = currentSettings
         val activeRules = currentRules
 
-        val decision = RoutingRuleMatcher.evaluate(
+        val rawDecision = RoutingRuleMatcher.evaluate(
             domain = domain,
             ipInt = dstIp,
             rules = activeRules,
@@ -529,6 +547,17 @@ class TunPacketEngine(
             legacyBypassLan = activeSettings.bypassLan,
             port = dstPort
         )
+
+        val decision = if (
+            rawDecision == RoutingRuleAction.AUTO &&
+            domain != null &&
+            !RoutingRuleMatcher.hasMatchingRule(domain, dstIp, activeRules, dstPort) &&
+            RoutingRuleMatcher.extractRootDomain(domain)?.let { probedProxyRootDomains.containsKey(it) } == true
+        ) {
+            RoutingRuleAction.PROXY
+        } else {
+            rawDecision
+        }
 
         return when (decision) {
             RoutingRuleAction.DIRECT -> {
@@ -613,6 +642,9 @@ class TunPacketEngine(
             val remoteStream = remoteAttempt.getOrNull()
             if (remoteStream != null) {
                 probeCache[cacheKey] = ProbeDecision.REMOTE_PROXY
+                RoutingRuleMatcher.extractRootDomain(domain)?.let { root ->
+                    probedProxyRootDomains[root] = true
+                }
                 myDeferred.complete(ProbeDecision.REMOTE_PROXY)
                 ProxyTelemetryBus.recordRouteEvent(targetLabel, dstHost, dstPort, RouteOutcome.AUTO_PROXY)
                 ProxyTelemetryBus.log(

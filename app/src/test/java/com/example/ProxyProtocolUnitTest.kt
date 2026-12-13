@@ -526,4 +526,113 @@ class ProxyProtocolUnitTest {
             )
         )
     }
+
+    @Test
+    fun `same root domain inherits remote proxy forwarding bidirectionally without re-probing`() {
+        // Root domain extraction checks (including ccTLD second-level public suffixes)
+        assertEquals("x.com", RoutingRuleMatcher.extractRootDomain("x.com"))
+        assertEquals("x.com", RoutingRuleMatcher.extractRootDomain("api.x.com"))
+        assertEquals("x.com", RoutingRuleMatcher.extractRootDomain("img.cdn.x.com"))
+        assertEquals("bbc.co.uk", RoutingRuleMatcher.extractRootDomain("api.bbc.co.uk"))
+        assertEquals("example.com.cn", RoutingRuleMatcher.extractRootDomain("cdn.example.com.cn"))
+        assertEquals("other.com.cn", RoutingRuleMatcher.extractRootDomain("other.com.cn"))
+        assertNull(RoutingRuleMatcher.extractRootDomain("192.168.1.1"))
+        assertNull(RoutingRuleMatcher.extractRootDomain("localhost"))
+
+        // Case A: root domain x.com:443 is PROXY -> api.x.com:443 and img.x.com:80 evaluate to PROXY directly
+        val rootProxyRules = listOf(
+            RoutingRule(id = "r1", pattern = "x.com:443", action = RoutingRuleAction.PROXY, autoDetected = false),
+            RoutingRule(id = "ip1", pattern = "8.8.8.8:443", action = RoutingRuleAction.PROXY, autoDetected = false)
+        )
+        assertEquals(
+            RoutingRuleAction.PROXY,
+            RoutingRuleMatcher.evaluate(
+                domain = "api.x.com",
+                ipInt = IpPacketCodec.ipStringToInt("104.244.42.1"),
+                rules = rootProxyRules,
+                defaultMode = DefaultRoutingMode.AUTO_PROBE_LOCAL_FIRST,
+                legacyBypassLan = false,
+                port = 443
+            )
+        )
+        assertEquals(
+            RoutingRuleAction.PROXY,
+            RoutingRuleMatcher.evaluate(
+                domain = "img.x.com",
+                ipInt = IpPacketCodec.ipStringToInt("104.244.42.2"),
+                rules = rootProxyRules,
+                defaultMode = DefaultRoutingMode.AUTO_PROBE_LOCAL_FIRST,
+                legacyBypassLan = false,
+                port = 80
+            )
+        )
+
+        // Case B: subdomain api.x.com:443 is PROXY -> root x.com and sibling img.x.com evaluate to PROXY directly
+        val subProxyRules = listOf(
+            RoutingRule(id = "r2", pattern = "api.x.com:443", action = RoutingRuleAction.PROXY, autoDetected = false),
+            RoutingRule(id = "r3", pattern = "local.x.com:443", action = RoutingRuleAction.DIRECT, autoDetected = false),
+            RoutingRule(id = "r4", pattern = "a.com.cn:443", action = RoutingRuleAction.PROXY, autoDetected = false)
+        )
+        assertEquals(
+            RoutingRuleAction.PROXY,
+            RoutingRuleMatcher.evaluate(
+                domain = "x.com",
+                ipInt = IpPacketCodec.ipStringToInt("104.244.42.1"),
+                rules = subProxyRules,
+                defaultMode = DefaultRoutingMode.AUTO_PROBE_LOCAL_FIRST,
+                legacyBypassLan = false,
+                port = 443
+            )
+        )
+        assertEquals(
+            RoutingRuleAction.PROXY,
+            RoutingRuleMatcher.evaluate(
+                domain = "img.x.com",
+                ipInt = IpPacketCodec.ipStringToInt("104.244.42.3"),
+                rules = subProxyRules,
+                defaultMode = DefaultRoutingMode.AUTO_PROBE_LOCAL_FIRST,
+                legacyBypassLan = false,
+                port = 443
+            )
+        )
+
+        // Manual DIRECT on a specific subdomain still wins over same-domain PROXY inheritance
+        assertEquals(
+            RoutingRuleAction.DIRECT,
+            RoutingRuleMatcher.evaluate(
+                domain = "local.x.com",
+                ipInt = IpPacketCodec.ipStringToInt("104.244.42.4"),
+                rules = subProxyRules,
+                defaultMode = DefaultRoutingMode.AUTO_PROBE_LOCAL_FIRST,
+                legacyBypassLan = false,
+                port = 443
+            )
+        )
+
+        // Different domain sharing .com.cn suffix must NOT falsely inherit PROXY
+        assertEquals(
+            RoutingRuleAction.AUTO,
+            RoutingRuleMatcher.evaluate(
+                domain = "b.com.cn",
+                ipInt = IpPacketCodec.ipStringToInt("1.2.3.5"),
+                rules = subProxyRules,
+                defaultMode = DefaultRoutingMode.AUTO_PROBE_LOCAL_FIRST,
+                legacyBypassLan = false,
+                port = 443
+            )
+        )
+
+        // Unrelated domain stays AUTO (not affected by x.com or IP rule)
+        assertEquals(
+            RoutingRuleAction.AUTO,
+            RoutingRuleMatcher.evaluate(
+                domain = "unrelated.org",
+                ipInt = IpPacketCodec.ipStringToInt("93.184.216.34"),
+                rules = subProxyRules,
+                defaultMode = DefaultRoutingMode.AUTO_PROBE_LOCAL_FIRST,
+                legacyBypassLan = false,
+                port = 443
+            )
+        )
+    }
 }

@@ -552,7 +552,7 @@ private fun RulesListPane(
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "首次访问站点端口时会自动测试本地网络是否可达；不可达将走服务端转发并锁定为强制远程规则，除非手动改为本地直连，否则再次访问不再重测。",
+                            text = "首次访问站点端口时会自动测试本地网络是否可达；不可达将走服务端转发并锁定为强制远程规则（同主域名的根域或子域均免测直走远程），除非手动改为本地直连。",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
