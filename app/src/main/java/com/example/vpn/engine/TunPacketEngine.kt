@@ -193,8 +193,18 @@ class TunPacketEngine(
         if (clearAllProbeCache) {
             probeCache.clear()
         } else {
+            val changedProxyRoots = HashSet<String>()
             for (key in keysToRemove) {
                 probeCache.remove(key)
+                val updated = newByPattern[key]
+                if (updated != null && updated.enabled && updated.action == RoutingRuleAction.PROXY) {
+                    RoutingRuleMatcher.extractRootDomainFromPattern(key)?.let { changedProxyRoots.add(it) }
+                }
+            }
+            if (changedProxyRoots.isNotEmpty()) {
+                probeCache.keys.removeIf { cachedKey ->
+                    RoutingRuleMatcher.extractRootDomainFromPattern(cachedKey) in changedProxyRoots
+                }
             }
         }
     }
@@ -562,12 +572,14 @@ class TunPacketEngine(
             port = dstPort
         )
 
-        val hasExplicitMatch = RoutingRuleMatcher.hasMatchingRule(domain, dstIp, activeRules, dstPort)
-        val inheritedRootDomain = if (
-            activeSettings.defaultRoutingMode == DefaultRoutingMode.AUTO_PROBE_LOCAL_FIRST &&
+        val bestRule = RoutingRuleMatcher.findBestMatchingRule(domain, dstIp, activeRules, dstPort)
+        val hasLockedOrManualRule = bestRule != null &&
+            (!bestRule.autoDetected || bestRule.action == RoutingRuleAction.PROXY)
+        val canInheritProxy = activeSettings.defaultRoutingMode == DefaultRoutingMode.AUTO_PROBE_LOCAL_FIRST &&
             domain != null &&
-            !hasExplicitMatch
-        ) {
+            !hasLockedOrManualRule
+
+        val inheritedRootDomain = if (canInheritProxy) {
             RoutingRuleMatcher.extractRootDomain(domain)?.takeIf { root ->
                 probedProxyRootDomains.containsKey(root) ||
                     RoutingRuleMatcher.hasSameRootDomainProxyRule(domain, activeRules)
@@ -576,7 +588,7 @@ class TunPacketEngine(
             null
         }
 
-        val decision = if (rawDecision == RoutingRuleAction.AUTO && inheritedRootDomain != null) {
+        val decision = if (inheritedRootDomain != null) {
             RoutingRuleAction.PROXY
         } else {
             rawDecision
@@ -601,7 +613,7 @@ class TunPacketEngine(
                 stream to RouteOutcome.RULE_PROXY
             }
             RoutingRuleAction.AUTO -> {
-                openWithAutoProbe(domain, targetLabel, dstHost, dstPort, dstIp, hasExplicitMatch)
+                openWithAutoProbe(domain, targetLabel, dstHost, dstPort, dstIp, hasLockedOrManualRule)
             }
         }
     }
@@ -616,7 +628,7 @@ class TunPacketEngine(
             ProxyTelemetryBus.log(
                 LogLevel.PROTOCOL,
                 "分流探测",
-                "同域名免测锁定: $ruleKey (关联主域名 $rootDomain) -> 自动添加强制远程转发规则"
+                "同域名免测锁定: $ruleKey (关联主域名 $rootDomain) -> 自动升级强制远程转发规则"
             )
             persistAutoRule(
                 ruleKey,
@@ -632,7 +644,7 @@ class TunPacketEngine(
         dstHost: String,
         dstPort: Int,
         dstIp: Int,
-        hasExplicitMatch: Boolean
+        hasLockedOrManualRule: Boolean
     ): Pair<ProxyStream, RouteOutcome> {
         val latestEpoch = ProxyTelemetryBus.probeCacheEpoch.get()
         if (seenCacheEpoch.getAndSet(latestEpoch) != latestEpoch) {
@@ -664,7 +676,7 @@ class TunPacketEngine(
             val lateInheritedRoot = if (
                 currentSettings.defaultRoutingMode == DefaultRoutingMode.AUTO_PROBE_LOCAL_FIRST &&
                 domain != null &&
-                !hasExplicitMatch
+                !hasLockedOrManualRule
             ) {
                 RoutingRuleMatcher.extractRootDomain(domain)?.takeIf { root ->
                     probedProxyRootDomains.containsKey(root) ||
@@ -718,6 +730,9 @@ class TunPacketEngine(
                 probeCache[cacheKey] = ProbeDecision.REMOTE_PROXY
                 RoutingRuleMatcher.extractRootDomain(domain)?.let { root ->
                     probedProxyRootDomains[root] = true
+                    probeCache.keys.removeIf { cachedKey ->
+                        cachedKey != cacheKey && RoutingRuleMatcher.extractRootDomainFromPattern(cachedKey) == root
+                    }
                 }
                 pendingInheritedProxyKeys.add(cacheKey.lowercase())
                 myDeferred.complete(ProbeDecision.REMOTE_PROXY)

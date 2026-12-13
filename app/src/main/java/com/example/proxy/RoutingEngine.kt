@@ -152,14 +152,12 @@ object RoutingRuleMatcher {
         }
     }
 
-    fun evaluate(
+    fun findBestMatchingRule(
         domain: String?,
         ipInt: Int?,
         rules: List<RoutingRule>,
-        defaultMode: DefaultRoutingMode,
-        legacyBypassLan: Boolean,
         port: Int? = null
-    ): RoutingRuleAction {
+    ): RoutingRule? {
         var bestRule: RoutingRule? = null
         var bestScore = -1
 
@@ -173,8 +171,28 @@ object RoutingRuleMatcher {
                 }
             }
         }
+        return bestRule
+    }
+
+    fun evaluate(
+        domain: String?,
+        ipInt: Int?,
+        rules: List<RoutingRule>,
+        defaultMode: DefaultRoutingMode,
+        legacyBypassLan: Boolean,
+        port: Int? = null
+    ): RoutingRuleAction {
+        val bestRule = findBestMatchingRule(domain, ipInt, rules, port)
 
         if (bestRule != null) {
+            if (
+                defaultMode == DefaultRoutingMode.AUTO_PROBE_LOCAL_FIRST &&
+                bestRule.autoDetected &&
+                bestRule.action != RoutingRuleAction.PROXY &&
+                hasSameRootDomainProxyRule(domain, rules)
+            ) {
+                return RoutingRuleAction.PROXY
+            }
             return bestRule.action
         }
 

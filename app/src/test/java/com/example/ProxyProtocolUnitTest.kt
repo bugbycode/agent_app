@@ -656,4 +656,84 @@ class ProxyProtocolUnitTest {
         )
         assertTrue(RoutingRuleMatcher.hasMatchingRule("api.x.com", null, wildcardRules, port = 443))
     }
+
+    @Test
+    fun `existing auto rules with same root domain automatically upgrade to forced proxy without clearing auto cache`() {
+        // Scenario 1: img.x.com:443 (auto DIRECT) and cdn.x.com:443 (auto AUTO) exist alongside manual DIRECT local.x.com:443 and unrelated ok.org:443
+        val initial = listOf(
+            RoutingRule(id = "img", pattern = "img.x.com:443", action = RoutingRuleAction.DIRECT, autoDetected = true, updatedAtMillis = 100L),
+            RoutingRule(id = "cdn", pattern = "cdn.x.com:443", action = RoutingRuleAction.AUTO, autoDetected = true, updatedAtMillis = 110L),
+            RoutingRule(id = "local", pattern = "local.x.com:443", action = RoutingRuleAction.DIRECT, autoDetected = false, updatedAtMillis = 120L),
+            RoutingRule(id = "other", pattern = "ok.org:443", action = RoutingRuleAction.DIRECT, autoDetected = true, updatedAtMillis = 130L)
+        )
+
+        // When x.com:443 is auto-probed as PROXY, img.x.com & cdn.x.com must upgrade to forced PROXY immediately
+        val afterRootProbe = ProxyConfigRepository.applyAutoDetectedRule(
+            current = initial,
+            pattern = "x.com:443",
+            action = RoutingRuleAction.PROXY,
+            note = "探测本地不可达 · 已锁定强制远程转发",
+            now = 2000L
+        )
+
+        val imgAfterProbe = afterRootProbe.first { it.pattern == "img.x.com:443" }
+        val cdnAfterProbe = afterRootProbe.first { it.pattern == "cdn.x.com:443" }
+        val localAfterProbe = afterRootProbe.first { it.pattern == "local.x.com:443" }
+        val otherAfterProbe = afterRootProbe.first { it.pattern == "ok.org:443" }
+
+        assertEquals(RoutingRuleAction.PROXY, imgAfterProbe.action)
+        assertFalse(imgAfterProbe.autoDetected)
+        assertEquals(RoutingRuleAction.PROXY, cdnAfterProbe.action)
+        assertFalse(cdnAfterProbe.autoDetected)
+        // Manual DIRECT rule and unrelated auto rule remain intact
+        assertEquals(RoutingRuleAction.DIRECT, localAfterProbe.action)
+        assertFalse(localAfterProbe.autoDetected)
+        assertEquals(RoutingRuleAction.DIRECT, otherAfterProbe.action)
+        assertTrue(otherAfterProbe.autoDetected)
+
+        // Scenario 2: Manually adding/switching api.y.com:443 to PROXY also upgrades existing auto img.y.com:443 and y.com:443
+        val yInitial = listOf(
+            RoutingRule(id = "y1", pattern = "img.y.com:443", action = RoutingRuleAction.DIRECT, autoDetected = true, updatedAtMillis = 200L),
+            RoutingRule(id = "y2", pattern = "y.com:443", action = RoutingRuleAction.AUTO, autoDetected = true, updatedAtMillis = 210L),
+            RoutingRule(id = "y3", pattern = "direct.y.com:443", action = RoutingRuleAction.DIRECT, autoDetected = false, updatedAtMillis = 220L)
+        )
+        val afterManualProxy = ProxyConfigRepository.applyManualRoutingRule(
+            current = yInitial,
+            rule = RoutingRule(id = "", pattern = "api.y.com:443", action = RoutingRuleAction.PROXY, autoDetected = false),
+            now = 3000L
+        )
+        assertEquals(RoutingRuleAction.PROXY, afterManualProxy.first { it.pattern == "img.y.com:443" }.action)
+        assertFalse(afterManualProxy.first { it.pattern == "img.y.com:443" }.autoDetected)
+        assertEquals(RoutingRuleAction.PROXY, afterManualProxy.first { it.pattern == "y.com:443" }.action)
+        assertFalse(afterManualProxy.first { it.pattern == "y.com:443" }.autoDetected)
+        assertEquals(RoutingRuleAction.DIRECT, afterManualProxy.first { it.pattern == "direct.y.com:443" }.action)
+
+        // Scenario 3: RoutingRuleMatcher.evaluate dynamically treats unpromoted auto DIRECT/AUTO rules as PROXY when sibling PROXY exists
+        val unpromotedRules = listOf(
+            RoutingRule(id = "u1", pattern = "x.com:443", action = RoutingRuleAction.PROXY, autoDetected = false),
+            RoutingRule(id = "u2", pattern = "img.x.com:443", action = RoutingRuleAction.DIRECT, autoDetected = true),
+            RoutingRule(id = "u3", pattern = "cdn.x.com:443", action = RoutingRuleAction.AUTO, autoDetected = true),
+            RoutingRule(id = "u4", pattern = "local.x.com:443", action = RoutingRuleAction.DIRECT, autoDetected = false)
+        )
+        assertEquals(
+            RoutingRuleAction.PROXY,
+            RoutingRuleMatcher.evaluate("img.x.com", null, unpromotedRules, DefaultRoutingMode.AUTO_PROBE_LOCAL_FIRST, false, port = 443)
+        )
+        assertEquals(
+            RoutingRuleAction.PROXY,
+            RoutingRuleMatcher.evaluate("cdn.x.com", null, unpromotedRules, DefaultRoutingMode.AUTO_PROBE_LOCAL_FIRST, false, port = 443)
+        )
+        assertEquals(
+            RoutingRuleAction.DIRECT,
+            RoutingRuleMatcher.evaluate("local.x.com", null, unpromotedRules, DefaultRoutingMode.AUTO_PROBE_LOCAL_FIRST, false, port = 443)
+        )
+
+        // Scenario 4: promoteSameDomainAutoRules upgrades existing mixed lists directly (e.g. on decode/load)
+        val promoted = ProxyConfigRepository.promoteSameDomainAutoRules(unpromotedRules, now = 4000L)
+        assertEquals(RoutingRuleAction.PROXY, promoted.first { it.pattern == "img.x.com:443" }.action)
+        assertFalse(promoted.first { it.pattern == "img.x.com:443" }.autoDetected)
+        assertEquals(RoutingRuleAction.PROXY, promoted.first { it.pattern == "cdn.x.com:443" }.action)
+        assertFalse(promoted.first { it.pattern == "cdn.x.com:443" }.autoDetected)
+        assertEquals(RoutingRuleAction.DIRECT, promoted.first { it.pattern == "local.x.com:443" }.action)
+    }
 }

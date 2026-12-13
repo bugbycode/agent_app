@@ -184,16 +184,13 @@ class ProxyConfigRepository(private val context: Context) {
 
     suspend fun saveRoutingRule(rule: RoutingRule) {
         context.proxyDataStore.edit { prefs ->
-            val current = decodeRoutingRules(prefs[Keys.ROUTING_RULES_JSON]).toMutableList()
-            val normalizedId = rule.id.ifBlank { UUID.randomUUID().toString() }
-            val normalizedRule = rule.copy(id = normalizedId)
-            val idx = current.indexOfFirst { it.id == normalizedId || it.pattern.equals(normalizedRule.pattern, ignoreCase = true) }
-            if (idx >= 0) {
-                current[idx] = normalizedRule.copy(id = current[idx].id)
-            } else {
-                current.add(0, normalizedRule)
-            }
-            prefs[Keys.ROUTING_RULES_JSON] = encodeRoutingRules(current)
+            val current = decodeRoutingRules(prefs[Keys.ROUTING_RULES_JSON])
+            val updated = applyManualRoutingRule(
+                current = current,
+                rule = rule,
+                now = System.currentTimeMillis()
+            )
+            prefs[Keys.ROUTING_RULES_JSON] = encodeRoutingRules(updated)
         }
     }
 
@@ -206,10 +203,22 @@ class ProxyConfigRepository(private val context: Context) {
 
     suspend fun toggleRoutingRuleEnabled(ruleId: String, enabled: Boolean) {
         context.proxyDataStore.edit { prefs ->
+            var toggledRule: RoutingRule? = null
             val updated = decodeRoutingRules(prefs[Keys.ROUTING_RULES_JSON]).map {
-                if (it.id == ruleId) it.copy(enabled = enabled) else it
+                if (it.id == ruleId) {
+                    val next = it.copy(enabled = enabled)
+                    toggledRule = next
+                    next
+                } else {
+                    it
+                }
             }
-            prefs[Keys.ROUTING_RULES_JSON] = encodeRoutingRules(updated)
+            val finalRules = if (toggledRule?.enabled == true && toggledRule?.action == RoutingRuleAction.PROXY) {
+                promoteSameDomainAutoRules(updated, sourcePattern = toggledRule!!.pattern)
+            } else {
+                updated
+            }
+            prefs[Keys.ROUTING_RULES_JSON] = encodeRoutingRules(finalRules)
         }
     }
 
@@ -358,7 +367,7 @@ class ProxyConfigRepository(private val context: Context) {
             return runCatching {
                 val array = JSONArray(rawJson)
                 val seenIds = HashSet<String>(array.length())
-                buildList {
+                val decoded = buildList {
                     for (i in 0 until array.length()) {
                         val obj = array.getJSONObject(i)
                         val actionName = obj.optString("action", RoutingRuleAction.AUTO.name)
@@ -388,6 +397,7 @@ class ProxyConfigRepository(private val context: Context) {
                         }
                     }
                 }
+                promoteSameDomainAutoRules(decoded)
             }.getOrDefault(emptyList())
         }
 
@@ -401,6 +411,29 @@ class ProxyConfigRepository(private val context: Context) {
         }
 
         private const val MAX_AUTO_DETECTED_RULES = 300
+
+        fun applyManualRoutingRule(
+            current: List<RoutingRule>,
+            rule: RoutingRule,
+            now: Long = System.currentTimeMillis()
+        ): List<RoutingRule> {
+            val updatedList = current.toMutableList()
+            val normalizedId = rule.id.ifBlank { UUID.randomUUID().toString() }
+            val normalizedRule = rule.copy(id = normalizedId)
+            val idx = updatedList.indexOfFirst {
+                it.id == normalizedId || it.pattern.equals(normalizedRule.pattern, ignoreCase = true)
+            }
+            if (idx >= 0) {
+                updatedList[idx] = normalizedRule.copy(id = updatedList[idx].id)
+            } else {
+                updatedList.add(0, normalizedRule)
+            }
+            return if (normalizedRule.enabled && normalizedRule.action == RoutingRuleAction.PROXY) {
+                promoteSameDomainAutoRules(updatedList, sourcePattern = normalizedRule.pattern, now = now)
+            } else {
+                updatedList
+            }
+        }
 
         fun applyAutoDetectedRule(
             current: List<RoutingRule>,
@@ -442,8 +475,14 @@ class ProxyConfigRepository(private val context: Context) {
                 updatedList.add(0, newRule)
             }
 
+            val afterPromotion = if (action == RoutingRuleAction.PROXY) {
+                promoteSameDomainAutoRules(updatedList, sourcePattern = cleanPattern, now = now)
+            } else {
+                updatedList
+            }
+
             // Cap only autoDetected=true (local/auto) rules; never evict forced PROXY or manual rules.
-            val autoRules = updatedList.filter { it.autoDetected }
+            val autoRules = afterPromotion.filter { it.autoDetected }
             if (autoRules.size > MAX_AUTO_DETECTED_RULES) {
                 val toRemoveCount = autoRules.size - MAX_AUTO_DETECTED_RULES
                 val oldestAutoIds = autoRules
@@ -451,9 +490,49 @@ class ProxyConfigRepository(private val context: Context) {
                     .take(toRemoveCount)
                     .map { it.id }
                     .toSet()
-                updatedList.removeAll { it.id in oldestAutoIds }
+                return afterPromotion.filterNot { it.id in oldestAutoIds }
             }
-            return updatedList
+            return afterPromotion
+        }
+
+        fun promoteSameDomainAutoRules(
+            current: List<RoutingRule>,
+            sourcePattern: String? = null,
+            now: Long = System.currentTimeMillis()
+        ): List<RoutingRule> {
+            val proxyRoots: Set<String> = if (sourcePattern != null) {
+                val root = com.example.proxy.RoutingRuleMatcher.extractRootDomainFromPattern(sourcePattern)
+                    ?: return current
+                setOf(root)
+            } else {
+                current.asSequence()
+                    .filter { it.enabled && it.action == RoutingRuleAction.PROXY }
+                    .mapNotNull { com.example.proxy.RoutingRuleMatcher.extractRootDomainFromPattern(it.pattern) }
+                    .toSet()
+            }
+            if (proxyRoots.isEmpty()) return current
+
+            var changed = false
+            val result = current.map { rule ->
+                if (rule.autoDetected && rule.action != RoutingRuleAction.PROXY) {
+                    val ruleRoot = com.example.proxy.RoutingRuleMatcher.extractRootDomainFromPattern(rule.pattern)
+                    if (ruleRoot != null && ruleRoot in proxyRoots) {
+                        changed = true
+                        rule.copy(
+                            action = RoutingRuleAction.PROXY,
+                            enabled = true,
+                            autoDetected = false,
+                            note = "同域名($ruleRoot)已走远程 · 自动升级为强制远程转发",
+                            updatedAtMillis = now
+                        )
+                    } else {
+                        rule
+                    }
+                } else {
+                    rule
+                }
+            }
+            return if (changed) result else current
         }
 
         fun resetAutoRulesForReprobe(
