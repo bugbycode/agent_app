@@ -113,7 +113,6 @@ class TunPacketEngine(
 
     private val tunWriteChannel = Channel<ByteArray>(capacity = 512)
     private val tcpSessions = ConcurrentHashMap<FlowKey, TcpFlowSession>()
-    private val ipToDomainMap = ConcurrentHashMap<Int, String>()
     private val probeCache = ConcurrentHashMap<String, ProbeDecision>()
     private val inflightProbes = ConcurrentHashMap<String, CompletableDeferred<ProbeDecision>>()
     private val seenCacheEpoch = AtomicLong(ProxyTelemetryBus.probeCacheEpoch.get())
@@ -138,17 +137,33 @@ class TunPacketEngine(
 
         val oldByPattern = oldRules.associateBy { it.pattern.lowercase() }
         val newByPattern = newRules.associateBy { it.pattern.lowercase() }
-        val manualOrResetChanged =
-            oldRules.any { old ->
-                val updated = newByPattern[old.pattern.lowercase()]
-                updated == null ||
-                    !updated.enabled ||
-                    updated.action == RoutingRuleAction.AUTO ||
-                    (!updated.autoDetected && updated != old)
-            } || newRules.any { !it.autoDetected && it != oldByPattern[it.pattern.lowercase()] }
+        val allPatterns = oldByPattern.keys + newByPattern.keys
+        var clearAllProbeCache = false
+        val keysToRemove = mutableListOf<String>()
 
-        if (manualOrResetChanged) {
+        for (pattern in allPatterns) {
+            val old = oldByPattern[pattern]
+            val updated = newByPattern[pattern]
+            val behaviorChanged = old == null ||
+                updated == null ||
+                old.action != updated.action ||
+                old.enabled != updated.enabled
+            if (behaviorChanged) {
+                if (pattern.contains(':')) {
+                    keysToRemove.add(pattern)
+                } else {
+                    clearAllProbeCache = true
+                    break
+                }
+            }
+        }
+
+        if (clearAllProbeCache) {
             probeCache.clear()
+        } else {
+            for (key in keysToRemove) {
+                probeCache.remove(key)
+            }
         }
     }
 
@@ -418,7 +433,7 @@ class TunPacketEngine(
 
             if (responseBytes != null && responseBytes.isNotEmpty()) {
                 DnsPacketParser.extractARecordIps(responseBytes)?.let { (domain, ips) ->
-                    recordDnsMapping(domain, ips)
+                    ProxyTelemetryBus.recordDnsMapping(domain, ips)
                 }
                 ProxyTelemetryBus.addBytesDown(responseBytes.size.toLong())
                 val responsePacket = IpPacketCodec.buildUdpPacket(
@@ -481,17 +496,6 @@ class TunPacketEngine(
         return null
     }
 
-    private fun recordDnsMapping(domain: String, ips: List<Int>) {
-        if (ipToDomainMap.size > 4096) {
-            ipToDomainMap.clear()
-        }
-        val normalized = domain.trim().lowercase().trimEnd('.')
-        if (normalized.isEmpty()) return
-        for (ip in ips) {
-            ipToDomainMap[ip] = normalized
-        }
-    }
-
     private fun connectLocalSocket(host: String, port: Int, timeoutMs: Int): SocketProxyStream {
         val socket = Socket()
         return try {
@@ -512,7 +516,7 @@ class TunPacketEngine(
         dstHost: String,
         dstPort: Int
     ): Pair<ProxyStream, RouteOutcome> {
-        val domain = ipToDomainMap[dstIp]
+        val domain = ProxyTelemetryBus.lookupDomainByIp(dstIp)
         val targetLabel = domain ?: dstHost
         val activeSettings = currentSettings
         val activeRules = currentRules
@@ -614,9 +618,9 @@ class TunPacketEngine(
                 ProxyTelemetryBus.log(
                     LogLevel.PROTOCOL,
                     "分流探测",
-                    "首次连接 $targetLabel:$dstPort -> $localReason，自动添加服务端转发规则"
+                    "首次连接 $targetLabel:$dstPort -> $localReason，已锁定为强制远程转发（再次访问不再重测）"
                 )
-                persistAutoRule(cacheKey, RoutingRuleAction.PROXY, "首次探测: $localReason，已切远程")
+                persistAutoRule(cacheKey, RoutingRuleAction.PROXY, "探测本地不可达($localReason) · 已锁定强制远程转发")
                 return remoteStream to RouteOutcome.AUTO_PROXY
             }
 
@@ -976,7 +980,7 @@ class TunPacketEngine(
                     )
                     sendToTun(synAck)
 
-                    val targetLabel = ipToDomainMap[key.dstIp]?.let { "$it ($dstHost)" } ?: dstHost
+                    val targetLabel = ProxyTelemetryBus.lookupDomainByIp(key.dstIp)?.let { "$it ($dstHost)" } ?: dstHost
                     ProxyTelemetryBus.log(
                         LogLevel.PROTOCOL,
                         outcome.label,

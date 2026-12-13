@@ -1,5 +1,6 @@
 package com.example
 
+import com.example.data.ProxyConfigRepository
 import com.example.model.DefaultRoutingMode
 import com.example.model.RoutingRule
 import com.example.model.RoutingRuleAction
@@ -398,5 +399,131 @@ class ProxyProtocolUnitTest {
         // Loopback redirect hijack detection
         assertTrue(LocalProbeEvaluator.isLoopbackHijackRedirect(302, "http://127.0.0.1/blocked"))
         assertFalse(LocalProbeEvaluator.isLoopbackHijackRedirect(302, "https://www.example.com/"))
+    }
+
+    @Test
+    fun `probed proxy rules lock as forced remote forwarding and are never reset or cleared by auto cache actions`() {
+        var rules = emptyList<RoutingRule>()
+
+        // 1. Probed remote forwarding -> locked with autoDetected = false
+        rules = ProxyConfigRepository.applyAutoDetectedRule(
+            current = rules,
+            pattern = "blocked.example.com:443",
+            action = RoutingRuleAction.PROXY,
+            note = "探测本地不可达 · 已锁定强制远程转发",
+            now = 1000L
+        )
+        // 2. Probed local direct -> remains autoDetected = true
+        rules = ProxyConfigRepository.applyAutoDetectedRule(
+            current = rules,
+            pattern = "local.example.com:443",
+            action = RoutingRuleAction.DIRECT,
+            note = "首次探测: HTTP 200",
+            now = 2000L
+        )
+
+        val blockedRule = rules.first { it.pattern == "blocked.example.com:443" }
+        val localRule = rules.first { it.pattern == "local.example.com:443" }
+        assertEquals(RoutingRuleAction.PROXY, blockedRule.action)
+        assertFalse(blockedRule.autoDetected)
+        assertEquals(RoutingRuleAction.DIRECT, localRule.action)
+        assertTrue(localRule.autoDetected)
+
+        // 3. Subsequent auto-probe cannot overwrite locked PROXY rule
+        val afterRetryDirect = ProxyConfigRepository.applyAutoDetectedRule(
+            current = rules,
+            pattern = "blocked.example.com:443",
+            action = RoutingRuleAction.DIRECT,
+            note = "should not overwrite",
+            now = 3000L
+        )
+        assertEquals(
+            RoutingRuleAction.PROXY,
+            afterRetryDirect.first { it.pattern == "blocked.example.com:443" }.action
+        )
+
+        // 4. Resetting probe cache resets auto DIRECT rule to AUTO, but keeps forced PROXY untouched
+        val afterReset = ProxyConfigRepository.resetAutoRulesForReprobe(afterRetryDirect, now = 4000L)
+        assertEquals(
+            RoutingRuleAction.PROXY,
+            afterReset.first { it.pattern == "blocked.example.com:443" }.action
+        )
+        assertEquals(
+            RoutingRuleAction.AUTO,
+            afterReset.first { it.pattern == "local.example.com:443" }.action
+        )
+
+        // 5. Clearing auto rules removes auto rules but preserves forced PROXY rule
+        val afterClearAuto = ProxyConfigRepository.removeAutoRulesKeepingForced(afterReset)
+        assertEquals(1, afterClearAuto.size)
+        assertEquals("blocked.example.com:443", afterClearAuto.single().pattern)
+        assertEquals(RoutingRuleAction.PROXY, afterClearAuto.single().action)
+
+        // 6. Legacy PROXY rule with autoDetected=true is normalized to locked autoDetected=false
+        val legacyRules = listOf(
+            RoutingRule(
+                id = "p1",
+                pattern = "legacy.blocked.com:443",
+                action = RoutingRuleAction.PROXY,
+                autoDetected = true
+            ),
+            RoutingRule(
+                id = "d1",
+                pattern = "legacy.local.com:80",
+                action = RoutingRuleAction.DIRECT,
+                autoDetected = true
+            )
+        ).map { ProxyConfigRepository.normalizeDecodedRule(it) }
+        assertFalse(legacyRules.first { it.pattern == "legacy.blocked.com:443" }.autoDetected)
+        assertTrue(legacyRules.first { it.pattern == "legacy.local.com:80" }.autoDetected)
+        val afterClearLegacy = ProxyConfigRepository.removeAutoRulesKeepingForced(legacyRules)
+        assertEquals(listOf("legacy.blocked.com:443"), afterClearLegacy.map { it.pattern })
+
+        // 7. Auto-detected cap (300) never evicts forced PROXY rules
+        var manyRules = listOf(blockedRule)
+        for (i in 1..305) {
+            manyRules = ProxyConfigRepository.applyAutoDetectedRule(
+                current = manyRules,
+                pattern = "host$i.example.com:443",
+                action = RoutingRuleAction.DIRECT,
+                note = "auto",
+                now = 5000L + i
+            )
+        }
+        assertTrue(manyRules.any { it.pattern == "blocked.example.com:443" && it.action == RoutingRuleAction.PROXY })
+        assertEquals(300, manyRules.count { it.autoDetected })
+
+        // 8. RoutingRuleMatcher directly returns PROXY (never AUTO) for locked site on subsequent visits
+        assertEquals(
+            RoutingRuleAction.PROXY,
+            RoutingRuleMatcher.evaluate(
+                domain = "blocked.example.com",
+                ipInt = IpPacketCodec.ipStringToInt("1.2.3.4"),
+                rules = manyRules,
+                defaultMode = DefaultRoutingMode.AUTO_PROBE_LOCAL_FIRST,
+                legacyBypassLan = false,
+                port = 443
+            )
+        )
+
+        // 9. Manual switch to DIRECT immediately routes locally
+        val manuallySwitched = manyRules.map {
+            if (it.pattern == "blocked.example.com:443") {
+                it.copy(action = RoutingRuleAction.DIRECT, autoDetected = false)
+            } else {
+                it
+            }
+        }
+        assertEquals(
+            RoutingRuleAction.DIRECT,
+            RoutingRuleMatcher.evaluate(
+                domain = "blocked.example.com",
+                ipInt = IpPacketCodec.ipStringToInt("1.2.3.4"),
+                rules = manuallySwitched,
+                defaultMode = DefaultRoutingMode.AUTO_PROBE_LOCAL_FIRST,
+                legacyBypassLan = false,
+                port = 443
+            )
+        )
     }
 }

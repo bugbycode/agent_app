@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -28,6 +29,7 @@ object ProxyTelemetryBus {
     val routeRecords: StateFlow<List<RouteTraceRecord>> = _routeRecords.asStateFlow()
 
     val probeCacheEpoch = AtomicLong(0L)
+    private val ipToDomainMap = ConcurrentHashMap<Int, String>()
 
     private val logSeq = AtomicLong(0L)
     private val bytesUpTotal = AtomicLong(0L)
@@ -200,6 +202,19 @@ object ProxyTelemetryBus {
             }
         }
     }
+
+    fun recordDnsMapping(domain: String, ips: List<Int>) {
+        if (ipToDomainMap.size > 4096) {
+            ipToDomainMap.clear()
+        }
+        val normalized = domain.trim().lowercase().trimEnd('.')
+        if (normalized.isEmpty()) return
+        for (ip in ips) {
+            ipToDomainMap[ip] = normalized
+        }
+    }
+
+    fun lookupDomainByIp(ipInt: Int): String? = ipToDomainMap[ipInt]
 
     fun clearProbeCache() {
         probeCacheEpoch.incrementAndGet()

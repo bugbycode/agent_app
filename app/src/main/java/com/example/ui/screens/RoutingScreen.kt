@@ -552,7 +552,7 @@ private fun RulesListPane(
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "首次访问站点端口时会自动测试本地网络是否可达，不可达再走服务端代理并自动生成规则；也可手动添加或在此强制切换是否转发。",
+                            text = "首次访问站点端口时会自动测试本地网络是否可达；不可达将走服务端转发并锁定为强制远程规则，除非手动改为本地直连，否则再次访问不再重测。",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -663,7 +663,7 @@ private fun RoutingRuleCard(
                             }
                         ) {
                             Text(
-                                text = if (rule.autoDetected) "自动探测" else "手动强制",
+                                text = if (rule.autoDetected) "自动探测" else "强制生效",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (rule.autoDetected) AmberConnecting else EmeraldConnected,
                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
@@ -982,8 +982,8 @@ private fun PaginationBar(
     onCyclePageSize: () -> Unit
 ) {
     Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.7f),
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)),
         modifier = Modifier.fillMaxWidth()
     ) {
@@ -1009,12 +1009,16 @@ private fun PaginationBar(
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                modifier = Modifier.weight(1f).padding(horizontal = 4.dp)
             ) {
                 Text(
                     text = "第 $currentPage / $totalPages 页 · 共 $totalItems 条",
                     style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurface
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
                 )
                 Surface(
                     shape = RoundedCornerShape(8.dp),

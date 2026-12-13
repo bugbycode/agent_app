@@ -332,8 +332,8 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             ProxyTelemetryBus.clearProbeCache()
             repository.resetAutoDetectedRulesToAuto()
-            ProxyTelemetryBus.log(LogLevel.INFO, "分流", "已重置探测缓存与自动规则，后续访问将重新探测本地可达性")
-            _events.tryEmit(VpnUiEvent.ShowMessage("已重置自动探测，下次访问将重新判断本地/远程"))
+            ProxyTelemetryBus.log(LogLevel.INFO, "分流", "已重置本地自动探测缓存（强制远程转发规则保持生效）")
+            _events.tryEmit(VpnUiEvent.ShowMessage("已重置本地探测，强制远程转发规则将继续生效"))
         }
     }
 
@@ -341,8 +341,8 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             ProxyTelemetryBus.clearProbeCache()
             repository.clearAutoDetectedRules()
-            ProxyTelemetryBus.log(LogLevel.INFO, "分流", "已清空自动记录的站点端口规则（保留手动规则）")
-            _events.tryEmit(VpnUiEvent.ShowMessage("已清空自动记录的站点规则"))
+            ProxyTelemetryBus.log(LogLevel.INFO, "分流", "已清空自动本地规则（保留强制远程转发与手动规则）")
+            _events.tryEmit(VpnUiEvent.ShowMessage("已清空自动本地规则（强制远程规则已保留）"))
         }
     }
 

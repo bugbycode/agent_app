@@ -54,8 +54,8 @@ enum class RoutingRuleAction(val label: String, val shortLabel: String) {
 
 enum class DefaultRoutingMode(val label: String, val description: String) {
     AUTO_PROBE_LOCAL_FIRST(
-        "智能探测（首次测本地 → 远程 → 本地）",
-        "首次连接自动测试本地网络是否可访问；不可达再走远程代理；两者均不可达默认本地网络"
+        "智能探测（首次测本地 → 远程锁定 → 本地）",
+        "首次连接自动测试本地网络；不可达则走远程并锁定为强制转发，除非手动改本地直连，否则不再重测"
     ),
     PROXY_ALL(
         "默认通过服务端转发",
