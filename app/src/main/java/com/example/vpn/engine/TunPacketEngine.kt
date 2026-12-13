@@ -121,6 +121,7 @@ class TunPacketEngine(
             }
         }
     }
+    private val pendingInheritedProxyKeys = ConcurrentHashMap.newKeySet<String>()
     private val inflightProbes = ConcurrentHashMap<String, CompletableDeferred<ProbeDecision>>()
     private val seenCacheEpoch = AtomicLong(ProxyTelemetryBus.probeCacheEpoch.get())
 
@@ -138,7 +139,9 @@ class TunPacketEngine(
         currentRules = newRules
 
         val latestRoots = HashSet<String>()
+        val newRulePatterns = HashSet<String>(newRules.size)
         for (rule in newRules) {
+            newRulePatterns.add(rule.pattern.lowercase())
             if (rule.enabled && rule.action == RoutingRuleAction.PROXY) {
                 RoutingRuleMatcher.extractRootDomainFromPattern(rule.pattern)?.let { latestRoots.add(it) }
             }
@@ -147,9 +150,20 @@ class TunPacketEngine(
         for (root in latestRoots) {
             probedProxyRootDomains[root] = true
         }
+        for (old in oldRules) {
+            val lower = old.pattern.lowercase()
+            if (lower !in newRulePatterns) {
+                pendingInheritedProxyKeys.remove(lower)
+            }
+        }
+        pendingInheritedProxyKeys.removeIf { key ->
+            val root = RoutingRuleMatcher.extractRootDomainFromPattern(key)
+            root == null || !probedProxyRootDomains.containsKey(root)
+        }
 
         if (modeChanged) {
             probeCache.clear()
+            pendingInheritedProxyKeys.clear()
             return
         }
 
@@ -548,12 +562,21 @@ class TunPacketEngine(
             port = dstPort
         )
 
-        val decision = if (
-            rawDecision == RoutingRuleAction.AUTO &&
+        val hasExplicitMatch = RoutingRuleMatcher.hasMatchingRule(domain, dstIp, activeRules, dstPort)
+        val inheritedRootDomain = if (
+            activeSettings.defaultRoutingMode == DefaultRoutingMode.AUTO_PROBE_LOCAL_FIRST &&
             domain != null &&
-            !RoutingRuleMatcher.hasMatchingRule(domain, dstIp, activeRules, dstPort) &&
-            RoutingRuleMatcher.extractRootDomain(domain)?.let { probedProxyRootDomains.containsKey(it) } == true
+            !hasExplicitMatch
         ) {
+            RoutingRuleMatcher.extractRootDomain(domain)?.takeIf { root ->
+                probedProxyRootDomains.containsKey(root) ||
+                    RoutingRuleMatcher.hasSameRootDomainProxyRule(domain, activeRules)
+            }
+        } else {
+            null
+        }
+
+        val decision = if (rawDecision == RoutingRuleAction.AUTO && inheritedRootDomain != null) {
             RoutingRuleAction.PROXY
         } else {
             rawDecision
@@ -566,6 +589,9 @@ class TunPacketEngine(
                 stream to RouteOutcome.RULE_DIRECT
             }
             RoutingRuleAction.PROXY -> {
+                if (inheritedRootDomain != null) {
+                    persistInheritedProxyRuleIfNeeded(targetLabel, dstPort, inheritedRootDomain)
+                }
                 val stream = proxyClient.openStream(
                     targetHost = targetLabel,
                     targetPort = dstPort,
@@ -575,8 +601,28 @@ class TunPacketEngine(
                 stream to RouteOutcome.RULE_PROXY
             }
             RoutingRuleAction.AUTO -> {
-                openWithAutoProbe(domain, targetLabel, dstHost, dstPort, dstIp)
+                openWithAutoProbe(domain, targetLabel, dstHost, dstPort, dstIp, hasExplicitMatch)
             }
+        }
+    }
+
+    private fun persistInheritedProxyRuleIfNeeded(
+        targetLabel: String,
+        dstPort: Int,
+        rootDomain: String
+    ) {
+        val ruleKey = "${targetLabel.trim().lowercase()}:$dstPort"
+        if (pendingInheritedProxyKeys.add(ruleKey)) {
+            ProxyTelemetryBus.log(
+                LogLevel.PROTOCOL,
+                "分流探测",
+                "同域名免测锁定: $ruleKey (关联主域名 $rootDomain) -> 自动添加强制远程转发规则"
+            )
+            persistAutoRule(
+                ruleKey,
+                RoutingRuleAction.PROXY,
+                "同域名($rootDomain)已走远程 · 免测锁定强制远程转发"
+            )
         }
     }
 
@@ -585,11 +631,13 @@ class TunPacketEngine(
         targetLabel: String,
         dstHost: String,
         dstPort: Int,
-        dstIp: Int
+        dstIp: Int,
+        hasExplicitMatch: Boolean
     ): Pair<ProxyStream, RouteOutcome> {
         val latestEpoch = ProxyTelemetryBus.probeCacheEpoch.get()
         if (seenCacheEpoch.getAndSet(latestEpoch) != latestEpoch) {
             probeCache.clear()
+            pendingInheritedProxyKeys.clear()
         }
 
         val cacheKey = "$targetLabel:$dstPort"
@@ -612,6 +660,32 @@ class TunPacketEngine(
         }
 
         try {
+            // Re-check same-domain proxy inheritance inside probe lock in case a sibling subdomain resolved right before us
+            val lateInheritedRoot = if (
+                currentSettings.defaultRoutingMode == DefaultRoutingMode.AUTO_PROBE_LOCAL_FIRST &&
+                domain != null &&
+                !hasExplicitMatch
+            ) {
+                RoutingRuleMatcher.extractRootDomain(domain)?.takeIf { root ->
+                    probedProxyRootDomains.containsKey(root) ||
+                        RoutingRuleMatcher.hasSameRootDomainProxyRule(domain, currentRules)
+                }
+            } else {
+                null
+            }
+            if (lateInheritedRoot != null) {
+                val stream = proxyClient.openStream(
+                    targetHost = targetLabel,
+                    targetPort = dstPort,
+                    socketProtector = { protectSocket(it) }
+                )
+                probeCache[cacheKey] = ProbeDecision.REMOTE_PROXY
+                myDeferred.complete(ProbeDecision.REMOTE_PROXY)
+                ProxyTelemetryBus.recordRouteEvent(targetLabel, dstHost, dstPort, RouteOutcome.RULE_PROXY)
+                persistInheritedProxyRuleIfNeeded(targetLabel, dstPort, lateInheritedRoot)
+                return stream to RouteOutcome.RULE_PROXY
+            }
+
             // Step 1: First-time connection tests local reachability (TCP + HTTP/HTTPS L7 check)
             val localProbe = probeLocalTarget(domain, dstHost, dstPort, dstIp)
             if (localProbe is LocalProbeOutcome.Reachable) {
@@ -645,6 +719,7 @@ class TunPacketEngine(
                 RoutingRuleMatcher.extractRootDomain(domain)?.let { root ->
                     probedProxyRootDomains[root] = true
                 }
+                pendingInheritedProxyKeys.add(cacheKey.lowercase())
                 myDeferred.complete(ProbeDecision.REMOTE_PROXY)
                 ProxyTelemetryBus.recordRouteEvent(targetLabel, dstHost, dstPort, RouteOutcome.AUTO_PROXY)
                 ProxyTelemetryBus.log(
@@ -656,16 +731,14 @@ class TunPacketEngine(
                 return remoteStream to RouteOutcome.AUTO_PROXY
             }
 
-            // Step 3: Both unreachable -> default to local network
-            probeCache[cacheKey] = ProbeDecision.BOTH_FAILED_LOCAL
+            // Step 3: Both unreachable -> do NOT lock a bogus DIRECT rule into persistent storage so next attempt can re-probe cleanly
             myDeferred.complete(ProbeDecision.BOTH_FAILED_LOCAL)
             ProxyTelemetryBus.recordRouteEvent(targetLabel, dstHost, dstPort, RouteOutcome.AUTO_FALLBACK_LOCAL)
             ProxyTelemetryBus.log(
                 LogLevel.WARN,
                 "分流探测",
-                "首次连接 $targetLabel:$dstPort -> $localReason 且服务端不可达，默认回落本地网络"
+                "首次连接 $targetLabel:$dstPort -> $localReason 且服务端不可达，本次未写入规则（下次访问将重试）"
             )
-            persistAutoRule(cacheKey, RoutingRuleAction.DIRECT, "首次探测: 均不可达($localReason)，默认本地")
             val err = remoteAttempt.exceptionOrNull()
             throw IllegalStateException("本地($localReason)与服务端均不可达 ($targetLabel:$dstPort): ${err?.message}")
         } catch (t: Throwable) {

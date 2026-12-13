@@ -634,5 +634,26 @@ class ProxyProtocolUnitTest {
                 port = 443
             )
         )
+
+        // Inherited subdomain without explicit rule must be detected as missing and persisted into rules list
+        assertFalse(RoutingRuleMatcher.hasMatchingRule("api.x.com", null, rootProxyRules, port = 443))
+        assertTrue(RoutingRuleMatcher.hasSameRootDomainProxyRule("api.x.com", rootProxyRules))
+        val persistedWithSub = ProxyConfigRepository.applyAutoDetectedRule(
+            current = rootProxyRules,
+            pattern = "Api.X.Com.:443",
+            action = RoutingRuleAction.PROXY,
+            note = "同域名(x.com)已走远程 · 免测锁定强制远程转发",
+            now = 9000L
+        )
+        val addedSubRule = persistedWithSub.firstOrNull { it.pattern == "api.x.com:443" }
+        assertNotNull(addedSubRule)
+        assertEquals(RoutingRuleAction.PROXY, addedSubRule!!.action)
+        assertFalse(addedSubRule.autoDetected)
+
+        // Wildcard *.x.com rule already explicitly matches api.x.com:443 (no duplicate rule needed)
+        val wildcardRules = listOf(
+            RoutingRule(id = "w1", pattern = "*.x.com", action = RoutingRuleAction.PROXY, autoDetected = false)
+        )
+        assertTrue(RoutingRuleMatcher.hasMatchingRule("api.x.com", null, wildcardRules, port = 443))
     }
 }

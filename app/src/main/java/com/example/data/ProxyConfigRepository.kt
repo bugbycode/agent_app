@@ -409,7 +409,7 @@ class ProxyConfigRepository(private val context: Context) {
             note: String,
             now: Long = System.currentTimeMillis()
         ): List<RoutingRule> {
-            val cleanPattern = pattern.trim().lowercase()
+            val cleanPattern = com.example.proxy.RoutingRuleMatcher.normalizePattern(pattern)
             if (cleanPattern.isEmpty()) return current
 
             val updatedList = current.toMutableList()

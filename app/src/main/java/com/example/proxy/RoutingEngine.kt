@@ -236,7 +236,7 @@ object RoutingRuleMatcher {
         return rules.any { it.enabled && matches(it.pattern, domain, ipInt, port) }
     }
 
-    private fun hasSameRootDomainProxyRule(
+    fun hasSameRootDomainProxyRule(
         domain: String?,
         rules: List<RoutingRule>
     ): Boolean {
