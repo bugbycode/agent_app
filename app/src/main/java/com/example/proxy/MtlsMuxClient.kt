@@ -229,7 +229,7 @@ class MtlsMuxTunnelClient(override val profile: ProxyServerProfile) : ProxyTunne
             active.removeStream(token, sendClose = true)
         })
 
-        active.registerStream(token, stream, connectDeferred)
+        active.registerStream(token, "$targetHost:$targetPort", stream, connectDeferred)
 
         val sent = active.enqueueFrame(
             Frame(
@@ -256,6 +256,11 @@ class MtlsMuxTunnelClient(override val profile: ProxyServerProfile) : ProxyTunne
             }
         } catch (t: Throwable) {
             active.removeStream(token, sendClose = true)
+            ProxyTelemetryBus.log(
+                LogLevel.WARN,
+                "mTLS",
+                "目标流建连超时或异常 -> $targetHost:$targetPort (${token.take(8)}): ${t.message ?: t.javaClass.simpleName}"
+            )
             throw IOException("目标连接 $targetHost:$targetPort 建连超时或失败: ${t.message}", t)
         }
 
@@ -374,6 +379,11 @@ class MtlsMuxTunnelClient(override val profile: ProxyServerProfile) : ProxyTunne
 
             return ActiveTransport(sslSocket, scope).also { it.startLoops() }
         } catch (t: Throwable) {
+            ProxyTelemetryBus.log(
+                LogLevel.ERROR,
+                "mTLS",
+                "mTLS 握手/建连失败 -> ${profile.endpoint}: ${t.message ?: t.javaClass.simpleName}"
+            )
             runCatching { rawSocket.close() }
             throw t
         }
@@ -387,6 +397,7 @@ class MtlsMuxTunnelClient(override val profile: ProxyServerProfile) : ProxyTunne
         private val writeQueue = Channel<Frame>(capacity = 1024)
         private val pendingConnects = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
         private val activeStreams = ConcurrentHashMap<String, MuxProxyStream>()
+        private val streamTargets = ConcurrentHashMap<String, String>()
         private val lastWriteMs = AtomicLong(System.currentTimeMillis())
         private val lastReadMs = AtomicLong(System.currentTimeMillis())
 
@@ -396,16 +407,28 @@ class MtlsMuxTunnelClient(override val profile: ProxyServerProfile) : ProxyTunne
 
         fun isAlive(): Boolean = alive.get() && !sslSocket.isClosed
 
-        fun registerStream(token: String, stream: MuxProxyStream, deferred: CompletableDeferred<Boolean>) {
+        fun registerStream(
+            token: String,
+            target: String,
+            stream: MuxProxyStream,
+            deferred: CompletableDeferred<Boolean>
+        ) {
+            streamTargets[token] = target
             pendingConnects[token] = deferred
             activeStreams[token] = stream
         }
 
         fun removeStream(token: String, sendClose: Boolean) {
+            val target = streamTargets.remove(token) ?: "未知目标"
             pendingConnects.remove(token)?.cancel()
             val removed = activeStreams.remove(token)
             removed?.markClosedInternal()
             if (sendClose && alive.get()) {
+                ProxyTelemetryBus.log(
+                    LogLevel.PROTOCOL,
+                    "mTLS-TX",
+                    "发送 CLOSE_CONNECTION -> $target (${token.take(8)})"
+                )
                 enqueueFrame(Frame(type = FrameType.CLOSE_CONNECTION, token = token))
             }
         }
@@ -445,13 +468,20 @@ class MtlsMuxTunnelClient(override val profile: ProxyServerProfile) : ProxyTunne
                         when (frame.type) {
                             FrameType.HEARTBEAT -> Unit
                             FrameType.CONNECTION_SUCCESS -> {
+                                val target = streamTargets[frame.token] ?: "未知目标"
+                                ProxyTelemetryBus.log(
+                                    LogLevel.PROTOCOL,
+                                    "mTLS-RX",
+                                    "收到 CONNECTION_SUCCESS -> $target (${frame.token.take(8)})"
+                                )
                                 pendingConnects.remove(frame.token)?.complete(true)
                             }
                             FrameType.CONNECTION_ERROR -> {
+                                val target = streamTargets.remove(frame.token) ?: "未知目标"
                                 ProxyTelemetryBus.log(
                                     LogLevel.WARN,
                                     "mTLS-RX",
-                                    "服务端拒绝目标建连 (${frame.token.take(8)})"
+                                    "服务端拒绝目标建连 -> $target (${frame.token.take(8)})"
                                 )
                                 pendingConnects.remove(frame.token)?.complete(false)
                                 activeStreams.remove(frame.token)?.markClosedInternal()
@@ -465,6 +495,12 @@ class MtlsMuxTunnelClient(override val profile: ProxyServerProfile) : ProxyTunne
                                 }
                             }
                             FrameType.CLOSE_CONNECTION -> {
+                                val target = streamTargets.remove(frame.token) ?: "未知目标"
+                                ProxyTelemetryBus.log(
+                                    LogLevel.PROTOCOL,
+                                    "mTLS-RX",
+                                    "收到服务端 CLOSE_CONNECTION -> $target (${frame.token.take(8)})"
+                                )
                                 pendingConnects.remove(frame.token)?.complete(false)
                                 activeStreams.remove(frame.token)?.markClosedInternal()
                             }
@@ -513,6 +549,7 @@ class MtlsMuxTunnelClient(override val profile: ProxyServerProfile) : ProxyTunne
                 stream.markClosedInternal()
             }
             activeStreams.clear()
+            streamTargets.clear()
             writeQueue.close()
             heartbeatJob?.cancel()
             writerJob?.cancel()

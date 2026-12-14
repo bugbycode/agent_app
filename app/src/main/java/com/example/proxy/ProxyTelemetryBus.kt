@@ -16,7 +16,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 object ProxyTelemetryBus {
-    private const val MAX_LOG_ENTRIES = 250
+    private const val MAX_LOG_ENTRIES = 2000
     private const val MAX_ROUTE_RECORDS = 120
 
     private val _traffic = MutableStateFlow(TrafficSnapshot())

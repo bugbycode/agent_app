@@ -22,8 +22,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Dns
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SettingsEthernet
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.FilterChip
@@ -31,6 +33,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -51,6 +54,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.model.LogLevel
 import com.example.model.ProxyLogEntry
+import com.example.model.RouteOutcome
 import com.example.ui.ProxyUiState
 import com.example.ui.theme.AmberConnecting
 import com.example.ui.theme.CoralError
@@ -62,9 +66,18 @@ import java.util.Locale
 
 private enum class LogFilter(val label: String) {
     ALL("全部"),
-    PROTOCOL("协议"),
+    CONNECTIONS("连接/分流/断开"),
+    PROTOCOL("协议/DNS"),
     ALERTS("警告/错误")
 }
+
+private val CONNECTION_LOG_TAGS = setOf(
+    "分流",
+    "分流探测",
+    "断开",
+    "TCP",
+    "TUN"
+) + RouteOutcome.entries.map { it.label }.toSet()
 
 @Composable
 fun LogsAndSettingsScreen(
@@ -147,6 +160,7 @@ fun LogsAndSettingsScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun LogsPane(
     logs: List<ProxyLogEntry>,
@@ -154,15 +168,29 @@ private fun LogsPane(
     modifier: Modifier = Modifier
 ) {
     var filter by remember { mutableStateOf(LogFilter.ALL) }
+    var searchQuery by remember { mutableStateOf("") }
     val timeFormatter = remember { SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault()) }
 
-    val filteredLogs = remember(logs, filter) {
-        val base = when (filter) {
+    val filteredLogs = remember(logs, filter, searchQuery) {
+        val trimmedQuery = searchQuery.trim()
+        val byCategory = when (filter) {
             LogFilter.ALL -> logs
-            LogFilter.PROTOCOL -> logs.filter { it.level == LogLevel.PROTOCOL || it.level == LogLevel.INFO }
+            LogFilter.CONNECTIONS -> logs.filter { it.tag in CONNECTION_LOG_TAGS }
+            LogFilter.PROTOCOL -> logs.filter {
+                it.level == LogLevel.PROTOCOL || it.tag == "DNS" || it.tag.startsWith("mTLS") ||
+                    it.tag == "SOCKS5" || it.tag == "HTTP-CONNECT"
+            }
             LogFilter.ALERTS -> logs.filter { it.level == LogLevel.WARN || it.level == LogLevel.ERROR }
         }
-        base.asReversed()
+        val byQuery = if (trimmedQuery.isEmpty()) {
+            byCategory
+        } else {
+            byCategory.filter {
+                it.message.contains(trimmedQuery, ignoreCase = true) ||
+                    it.tag.contains(trimmedQuery, ignoreCase = true)
+            }
+        }
+        byQuery.asReversed()
     }
 
     Surface(
@@ -186,7 +214,7 @@ private fun LogsPane(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "报文与握手日志",
+                        text = "报文与连接日志 (${filteredLogs.size})",
                         style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.onSurface
                     )
@@ -202,7 +230,10 @@ private fun LogsPane(
                 }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
                 LogFilter.entries.forEach { item ->
                     FilterChip(
                         selected = filter == item,
@@ -211,6 +242,43 @@ private fun LogsPane(
                     )
                 }
             }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                placeholder = {
+                    Text(
+                        text = "筛选域名 / IP / #会话编号 / 关键词",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Rounded.Search,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                },
+                trailingIcon = {
+                    if (searchQuery.isNotEmpty()) {
+                        IconButton(onClick = { searchQuery = "" }) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "清除筛选",
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                },
+                singleLine = true,
+                textStyle = MaterialTheme.typography.bodySmall,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("logs_search_input")
+            )
 
             Spacer(modifier = Modifier.height(8.dp))
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))

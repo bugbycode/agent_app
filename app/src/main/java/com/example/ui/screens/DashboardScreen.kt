@@ -135,7 +135,7 @@ fun DashboardScreen(
                     onOpenRouting = onOpenRouting
                 )
                 RecentLogsCard(
-                    logs = state.logs.takeLast(16).reversed(),
+                    logs = state.logs.takeLast(30).reversed(),
                     onOpenLogs = onOpenLogs,
                     modifier = Modifier.weight(1f)
                 )
@@ -164,9 +164,9 @@ fun DashboardScreen(
                 onOpenRouting = onOpenRouting
             )
             RecentLogsCard(
-                logs = state.logs.takeLast(5).reversed(),
+                logs = state.logs.takeLast(12).reversed(),
                 onOpenLogs = onOpenLogs,
-                modifier = Modifier.height(210.dp)
+                modifier = Modifier.height(260.dp)
             )
             Spacer(modifier = Modifier.height(8.dp))
         }
@@ -610,7 +610,7 @@ private fun RecentLogsCard(
                                 text = entry.message,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 2,
+                                maxLines = 3,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f)
                             )

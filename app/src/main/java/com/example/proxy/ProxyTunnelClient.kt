@@ -1,5 +1,6 @@
 package com.example.proxy
 
+import com.example.model.LogLevel
 import com.example.model.ProxyProtocol
 import com.example.model.ProxyServerProfile
 import kotlinx.coroutines.Dispatchers
@@ -139,8 +140,18 @@ class Socks5TunnelClient(override val profile: ProxyServerProfile) : ProxyTunnel
             }
 
             socket.soTimeout = 0
+            ProxyTelemetryBus.log(
+                LogLevel.PROTOCOL,
+                "SOCKS5",
+                "隧道建连成功 -> $targetHost:$targetPort (节点 ${profile.endpoint})"
+            )
             SocketProxyStream(socket)
         } catch (t: Throwable) {
+            ProxyTelemetryBus.log(
+                LogLevel.WARN,
+                "SOCKS5",
+                "隧道建连失败 -> $targetHost:$targetPort (节点 ${profile.endpoint}): ${t.message ?: t.javaClass.simpleName}"
+            )
             runCatching { socket.close() }
             throw t
         }
@@ -304,8 +315,18 @@ class HttpConnectTunnelClient(override val profile: ProxyServerProfile) : ProxyT
             }
 
             socket.soTimeout = 0
+            ProxyTelemetryBus.log(
+                LogLevel.PROTOCOL,
+                "HTTP-CONNECT",
+                "隧道建连成功 -> $targetHost:$targetPort (节点 ${profile.endpoint})"
+            )
             SocketProxyStream(socket)
         } catch (t: Throwable) {
+            ProxyTelemetryBus.log(
+                LogLevel.WARN,
+                "HTTP-CONNECT",
+                "隧道建连失败 -> $targetHost:$targetPort (节点 ${profile.endpoint}): ${t.message ?: t.javaClass.simpleName}"
+            )
             runCatching { socket.close() }
             throw t
         }
