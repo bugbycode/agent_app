@@ -454,6 +454,9 @@ class ProxyConfigRepository(private val context: Context) {
             if (existing != null && !existing.autoDetected && existing.action != RoutingRuleAction.AUTO) {
                 return current
             }
+            if (existing == null && action == RoutingRuleAction.AUTO) {
+                return current
+            }
 
             // Once auto-probe determines remote proxy forwarding, promote and lock it as a forced PROXY rule
             // so future visits always go via remote proxy without re-probing unless manually switched to DIRECT.

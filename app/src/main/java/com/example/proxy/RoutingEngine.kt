@@ -429,6 +429,36 @@ object LocalProbeEvaluator {
             lower.startsWith("http://0.0.0.0")
     }
 
+    fun isConnectionResetThrowable(throwable: Throwable?): Boolean {
+        if (throwable == null) return false
+        val visited = HashSet<Throwable>()
+        val queue = ArrayDeque<Throwable>()
+        queue.addLast(throwable)
+        while (queue.isNotEmpty() && visited.size < 32) {
+            val current = queue.removeFirst()
+            if (!visited.add(current)) continue
+            if (current is java.io.EOFException) return true
+            val msg = current.message?.lowercase()
+            if (msg != null && (
+                    msg.contains("connection reset") ||
+                        msg.contains("reset by peer") ||
+                        msg.contains("econnreset") ||
+                        msg.contains("broken pipe") ||
+                        msg.contains("epipe") ||
+                        msg.contains("connection abort") ||
+                        msg.contains("econnaborted")
+                    )
+            ) {
+                return true
+            }
+            current.cause?.let { queue.addLast(it) }
+            for (sup in current.suppressed) {
+                queue.addLast(sup)
+            }
+        }
+        return false
+    }
+
     fun buildHeadProbeRequest(hostHeader: String): ByteArray {
         return buildString {
             append("HEAD / HTTP/1.1\r\n")

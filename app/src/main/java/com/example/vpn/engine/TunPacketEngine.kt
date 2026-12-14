@@ -51,6 +51,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLContext
@@ -130,6 +131,14 @@ class TunPacketEngine(
         val srcPort: Int,
         val dstIp: Int,
         val dstPort: Int
+    )
+
+    private data class RoutedStreamResult(
+        val stream: ProxyStream,
+        val outcome: RouteOutcome,
+        val targetLabel: String,
+        val cacheKey: String,
+        val canAutoFailoverOnReset: Boolean
     )
 
     fun updateRoutingConfig(newSettings: ProxySettings, newRules: List<RoutingRule>) {
@@ -557,9 +566,10 @@ class TunPacketEngine(
         dstIp: Int,
         dstHost: String,
         dstPort: Int
-    ): Pair<ProxyStream, RouteOutcome> {
+    ): RoutedStreamResult {
         val domain = ProxyTelemetryBus.lookupDomainByIp(dstIp)
         val targetLabel = domain ?: dstHost
+        val cacheKey = "$targetLabel:$dstPort"
         val activeSettings = currentSettings
         val activeRules = currentRules
 
@@ -594,11 +604,20 @@ class TunPacketEngine(
             rawDecision
         }
 
+        val allowAutoResetFailover = activeSettings.defaultRoutingMode == DefaultRoutingMode.AUTO_PROBE_LOCAL_FIRST &&
+            !hasLockedOrManualRule
+
         return when (decision) {
             RoutingRuleAction.DIRECT -> {
                 val stream = connectLocalSocket(dstHost, dstPort, LOCAL_CONNECT_TIMEOUT_MS)
                 ProxyTelemetryBus.recordRouteEvent(targetLabel, dstHost, dstPort, RouteOutcome.RULE_DIRECT)
-                stream to RouteOutcome.RULE_DIRECT
+                RoutedStreamResult(
+                    stream = stream,
+                    outcome = RouteOutcome.RULE_DIRECT,
+                    targetLabel = targetLabel,
+                    cacheKey = cacheKey,
+                    canAutoFailoverOnReset = allowAutoResetFailover && bestRule?.autoDetected == true
+                )
             }
             RoutingRuleAction.PROXY -> {
                 if (inheritedRootDomain != null) {
@@ -610,10 +629,23 @@ class TunPacketEngine(
                     socketProtector = { protectSocket(it) }
                 )
                 ProxyTelemetryBus.recordRouteEvent(targetLabel, dstHost, dstPort, RouteOutcome.RULE_PROXY)
-                stream to RouteOutcome.RULE_PROXY
+                RoutedStreamResult(
+                    stream = stream,
+                    outcome = RouteOutcome.RULE_PROXY,
+                    targetLabel = targetLabel,
+                    cacheKey = cacheKey,
+                    canAutoFailoverOnReset = false
+                )
             }
             RoutingRuleAction.AUTO -> {
-                openWithAutoProbe(domain, targetLabel, dstHost, dstPort, dstIp, hasLockedOrManualRule)
+                val (stream, outcome) = openWithAutoProbe(domain, targetLabel, dstHost, dstPort, dstIp, hasLockedOrManualRule)
+                RoutedStreamResult(
+                    stream = stream,
+                    outcome = outcome,
+                    targetLabel = targetLabel,
+                    cacheKey = cacheKey,
+                    canAutoFailoverOnReset = outcome == RouteOutcome.AUTO_LOCAL
+                )
             }
         }
     }
@@ -934,13 +966,24 @@ class TunPacketEngine(
     private fun describeProbeException(t: Throwable): String {
         val root = generateSequence(t) { it.cause }.lastOrNull() ?: t
         return when {
+            LocalProbeEvaluator.isConnectionResetThrowable(t) -> "本地连接被重置 (Connection reset)"
             t is SocketTimeoutException || root is SocketTimeoutException -> "本地连接或响应超时"
             t is ConnectException || root is ConnectException -> "本地端口拒绝连接"
             t is NoRouteToHostException || root is NoRouteToHostException -> "本地网络/网关不可达"
             t is SSLHandshakeException || t is SSLException -> "本地 TLS/HTTPS 握手失败"
-            t is EOFException || root is EOFException -> "本地连接被对端重置"
             else -> "本地不可达 (${root.message ?: t.javaClass.simpleName})"
         }
+    }
+
+    private fun markRemoteProxyLocked(targetLabel: String, cacheKey: String) {
+        probeCache[cacheKey] = ProbeDecision.REMOTE_PROXY
+        RoutingRuleMatcher.extractRootDomain(targetLabel)?.let { root ->
+            probedProxyRootDomains[root] = true
+            probeCache.keys.removeIf { cachedKey ->
+                cachedKey != cacheKey && RoutingRuleMatcher.extractRootDomainFromPattern(cachedKey) == root
+            }
+        }
+        pendingInheritedProxyKeys.add(cacheKey.lowercase())
     }
 
     private fun persistAutoRule(pattern: String, action: RoutingRuleAction, note: String) {
@@ -1058,6 +1101,7 @@ class TunPacketEngine(
         private val clientNextSeq = AtomicLong((initialClientSeq + 1L) and 0xFFFFFFFFL)
         private val serverSeq = AtomicLong((System.nanoTime() and 0x7FFFFFFFL))
         private val established = AtomicBoolean(false)
+        private val appSentFin = AtomicBoolean(false)
         val isClosed = AtomicBoolean(false)
         val lastActiveMs = AtomicLong(System.currentTimeMillis())
 
@@ -1073,18 +1117,21 @@ class TunPacketEngine(
 
             sessionJob = engineScope.launch {
                 try {
-                    val (stream, outcome) = openRoutedTcpStream(
+                    val routed = openRoutedTcpStream(
                         dstIp = key.dstIp,
                         dstHost = dstHost,
                         dstPort = key.dstPort
                     )
 
                     if (isClosed.get()) {
-                        runCatching { stream.close() }
+                        runCatching { routed.stream.close() }
                         return@launch
                     }
 
-                    upstreamStream = stream
+                    var activeStream = routed.stream
+                    var activeOutcome = routed.outcome
+                    var allowFailover = routed.canAutoFailoverOnReset
+                    upstreamStream = activeStream
                     established.set(true)
 
                     val synAck = IpPacketCodec.buildTcpPacket(
@@ -1103,80 +1150,174 @@ class TunPacketEngine(
                     val targetLabel = ProxyTelemetryBus.lookupDomainByIp(key.dstIp)?.let { "$it ($dstHost)" } ?: dstHost
                     ProxyTelemetryBus.log(
                         LogLevel.PROTOCOL,
-                        outcome.label,
+                        activeOutcome.label,
                         "建立连接 -> $targetLabel:${key.dstPort}"
                     )
 
-                    coroutineScope {
-                        val writerJob = launch {
-                            try {
-                                for (chunk in outboundToProxy) {
-                                    if (isClosed.get()) break
-                                    stream.write(chunk)
-                                    ProxyTelemetryBus.addBytesUp(chunk.size.toLong())
-                                    lastActiveMs.set(System.currentTimeMillis())
+                    val upstreamBytesRead = AtomicLong(0L)
+                    val clientBytesSent = AtomicLong(0L)
+                    val initialClientChunks = ArrayList<ByteArray>()
+                    var bufferedClientBytes = 0
+                    var replayOverflowed = false
+
+                    while (!isClosed.get()) {
+                        val writeFailure = AtomicReference<Throwable?>(null)
+                        val readFailure = AtomicReference<Throwable?>(null)
+
+                        coroutineScope {
+                            val writerJob = launch {
+                                try {
+                                    for (chunk in outboundToProxy) {
+                                        if (isClosed.get()) break
+                                        if (allowFailover && upstreamBytesRead.get() == 0L && !replayOverflowed) {
+                                            if (bufferedClientBytes + chunk.size <= MAX_REPLAY_BUFFER_BYTES) {
+                                                initialClientChunks.add(chunk)
+                                                bufferedClientBytes += chunk.size
+                                            } else {
+                                                replayOverflowed = true
+                                                initialClientChunks.clear()
+                                            }
+                                        }
+                                        activeStream.write(chunk)
+                                        clientBytesSent.addAndGet(chunk.size.toLong())
+                                        ProxyTelemetryBus.addBytesUp(chunk.size.toLong())
+                                        lastActiveMs.set(System.currentTimeMillis())
+                                    }
+                                } catch (ce: CancellationException) {
+                                    throw ce
+                                } catch (t: Throwable) {
+                                    writeFailure.compareAndSet(null, t)
+                                    // Broken/closed socket on write; close stream so readerJob exits cleanly
+                                    runCatching { activeStream.close() }
                                 }
-                            } catch (ce: CancellationException) {
-                                throw ce
-                            } catch (_: Throwable) {
-                                // Broken/closed socket on write; close stream so readerJob exits cleanly
-                                runCatching { stream.close() }
+                            }
+
+                            val readerJob = launch {
+                                val readBuf = ByteArray(maxSegmentPayload)
+                                try {
+                                    while (isActive && !isClosed.get()) {
+                                        val read = activeStream.read(readBuf)
+                                        if (read < 0) break
+                                        if (read == 0) continue
+
+                                        upstreamBytesRead.addAndGet(read.toLong())
+                                        lastActiveMs.set(System.currentTimeMillis())
+                                        ProxyTelemetryBus.addBytesDown(read.toLong())
+
+                                        val payload = readBuf.copyOfRange(0, read)
+                                        val seq = serverSeq.getAndAdd(read.toLong()) and 0xFFFFFFFFL
+                                        val dataPkt = IpPacketCodec.buildTcpPacket(
+                                            srcIp = key.dstIp,
+                                            dstIp = key.srcIp,
+                                            srcPort = key.dstPort,
+                                            dstPort = key.srcPort,
+                                            seqNum = seq,
+                                            ackNum = clientNextSeq.get(),
+                                            flags = IpPacketCodec.TCP_PSH or IpPacketCodec.TCP_ACK,
+                                            windowSize = 65535,
+                                            payload = payload,
+                                            ipId = nextIpId()
+                                        )
+                                        sendToTun(dataPkt)
+                                    }
+                                } catch (ce: CancellationException) {
+                                    throw ce
+                                } catch (t: Throwable) {
+                                    if (!isClosed.get()) {
+                                        readFailure.set(t)
+                                    }
+                                }
+                            }
+
+                            readerJob.join()
+                            writerJob.cancel()
+                        }
+
+                        val failure = writeFailure.get() ?: readFailure.get()
+                        val earlyResetOnLocal = allowFailover &&
+                            upstreamBytesRead.get() == 0L &&
+                            !isClosed.get() &&
+                            (
+                                (failure != null && LocalProbeEvaluator.isConnectionResetThrowable(failure)) ||
+                                    (failure == null && clientBytesSent.get() > 0L && !appSentFin.get() &&
+                                        (LocalProbeEvaluator.isHttpPort(key.dstPort) || LocalProbeEvaluator.isHttpsPort(key.dstPort)))
+                                )
+
+                        if (earlyResetOnLocal) {
+                            allowFailover = false
+                            runCatching { activeStream.close() }
+                            probeCache.remove(routed.cacheKey)
+
+                            val remoteAttempt = runCatching {
+                                proxyClient.openStream(
+                                    targetHost = routed.targetLabel,
+                                    targetPort = key.dstPort,
+                                    socketProtector = { protectSocket(it) }
+                                )
+                            }
+                            val remoteStream = remoteAttempt.getOrNull()
+                            if (remoteStream != null) {
+                                markRemoteProxyLocked(routed.targetLabel, routed.cacheKey)
+                                ProxyTelemetryBus.log(
+                                    LogLevel.PROTOCOL,
+                                    "分流探测",
+                                    "本地连接被重置 (${failure?.message ?: "对端提前断开"}) -> ${routed.cacheKey} 判定本地不可达，已锁定强制远程转发"
+                                )
+                                persistAutoRule(
+                                    routed.cacheKey,
+                                    RoutingRuleAction.PROXY,
+                                    "本地连接被重置(Connection reset) · 已锁定强制远程转发"
+                                )
+
+                                if (!replayOverflowed) {
+                                    activeStream = remoteStream
+                                    upstreamStream = remoteStream
+                                    activeOutcome = RouteOutcome.AUTO_PROXY
+                                    for (chunk in initialClientChunks) {
+                                        remoteStream.write(chunk)
+                                    }
+                                    initialClientChunks.clear()
+                                    ProxyTelemetryBus.recordRouteEvent(
+                                        routed.targetLabel,
+                                        dstHost,
+                                        key.dstPort,
+                                        RouteOutcome.AUTO_PROXY
+                                    )
+                                    continue
+                                } else {
+                                    runCatching { remoteStream.close() }
+                                    throw failure ?: IllegalStateException("本地连接被重置，已锁定远程转发，请重试连接")
+                                }
+                            } else {
+                                persistAutoRule(
+                                    routed.cacheKey,
+                                    RoutingRuleAction.AUTO,
+                                    "本地连接被重置且服务端暂不可达，待重测"
+                                )
+                                throw failure ?: (remoteAttempt.exceptionOrNull()
+                                    ?: IllegalStateException("本地连接被重置且服务端不可达 (${routed.cacheKey})"))
                             }
                         }
 
-                        val readerJob = launch {
-                            val readBuf = ByteArray(maxSegmentPayload)
-                            try {
-                                while (isActive && !isClosed.get()) {
-                                    val read = stream.read(readBuf)
-                                    if (read < 0) break
-                                    if (read == 0) continue
-
-                                    lastActiveMs.set(System.currentTimeMillis())
-                                    ProxyTelemetryBus.addBytesDown(read.toLong())
-
-                                    val payload = readBuf.copyOfRange(0, read)
-                                    val seq = serverSeq.getAndAdd(read.toLong()) and 0xFFFFFFFFL
-                                    val dataPkt = IpPacketCodec.buildTcpPacket(
-                                        srcIp = key.dstIp,
-                                        dstIp = key.srcIp,
-                                        srcPort = key.dstPort,
-                                        dstPort = key.srcPort,
-                                        seqNum = seq,
-                                        ackNum = clientNextSeq.get(),
-                                        flags = IpPacketCodec.TCP_PSH or IpPacketCodec.TCP_ACK,
-                                        windowSize = 65535,
-                                        payload = payload,
-                                        ipId = nextIpId()
-                                    )
-                                    sendToTun(dataPkt)
-                                }
-
-                                if (!isClosed.get()) {
-                                    val finPkt = IpPacketCodec.buildTcpPacket(
-                                        srcIp = key.dstIp,
-                                        dstIp = key.srcIp,
-                                        srcPort = key.dstPort,
-                                        dstPort = key.srcPort,
-                                        seqNum = serverSeq.getAndIncrement() and 0xFFFFFFFFL,
-                                        ackNum = clientNextSeq.get(),
-                                        flags = IpPacketCodec.TCP_FIN or IpPacketCodec.TCP_ACK,
-                                        windowSize = 65535,
-                                        ipId = nextIpId()
-                                    )
-                                    sendToTun(finPkt)
-                                }
-                            } catch (ce: CancellationException) {
-                                throw ce
-                            } catch (t: Throwable) {
-                                if (!isClosed.get()) {
-                                    throw t
-                                }
-                            }
+                        if (failure != null) {
+                            throw failure
                         }
 
-                        readerJob.join()
-                        writerJob.cancel()
+                        if (!isClosed.get()) {
+                            val finPkt = IpPacketCodec.buildTcpPacket(
+                                srcIp = key.dstIp,
+                                dstIp = key.srcIp,
+                                srcPort = key.dstPort,
+                                dstPort = key.srcPort,
+                                seqNum = serverSeq.getAndIncrement() and 0xFFFFFFFFL,
+                                ackNum = clientNextSeq.get(),
+                                flags = IpPacketCodec.TCP_FIN or IpPacketCodec.TCP_ACK,
+                                windowSize = 65535,
+                                ipId = nextIpId()
+                            )
+                            sendToTun(finPkt)
+                        }
+                        break
                     }
                 } catch (ce: CancellationException) {
                     throw ce
@@ -1223,6 +1364,7 @@ class TunPacketEngine(
             }
 
             if (tcp.hasFin) {
+                appSentFin.set(true)
                 val expectedAfterFin = (clientNextSeq.get() + 1L) and 0xFFFFFFFFL
                 clientNextSeq.set(expectedAfterFin)
                 sendAck()
@@ -1260,6 +1402,7 @@ class TunPacketEngine(
         private const val SESSION_IDLE_TIMEOUT_MS = 90_000L
         private const val LOCAL_PROBE_TIMEOUT_MS = 2_200
         private const val LOCAL_CONNECT_TIMEOUT_MS = 5_000
+        private const val MAX_REPLAY_BUFFER_BYTES = 32 * 1024
         private val TUN_LOCAL_IP_INT = IpPacketCodec.ipStringToInt("10.0.0.2")
     }
 }

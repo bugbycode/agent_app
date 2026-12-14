@@ -736,4 +736,33 @@ class ProxyProtocolUnitTest {
         assertFalse(promoted.first { it.pattern == "cdn.x.com:443" }.autoDetected)
         assertEquals(RoutingRuleAction.DIRECT, promoted.first { it.pattern == "local.x.com:443" }.action)
     }
+
+    @Test
+    fun `local probe evaluator accurately detects connection reset and peer reset exceptions`() {
+        assertTrue(LocalProbeEvaluator.isConnectionResetThrowable(java.net.SocketException("Connection reset")))
+        assertTrue(LocalProbeEvaluator.isConnectionResetThrowable(java.net.SocketException("Connection reset by peer")))
+        assertTrue(LocalProbeEvaluator.isConnectionResetThrowable(java.net.SocketException("Software caused connection abort: recv failed")))
+        assertTrue(LocalProbeEvaluator.isConnectionResetThrowable(java.io.IOException("Broken pipe")))
+        assertTrue(LocalProbeEvaluator.isConnectionResetThrowable(java.io.EOFException("Unexpected EOF")))
+        assertTrue(
+            LocalProbeEvaluator.isConnectionResetThrowable(
+                javax.net.ssl.SSLHandshakeException(
+                    "Read error: I/O error during system call, Connection reset by peer"
+                )
+            )
+        )
+        assertTrue(
+            LocalProbeEvaluator.isConnectionResetThrowable(
+                java.io.IOException(
+                    "TLS handshake failed",
+                    java.net.SocketException("recvfrom failed: ECONNRESET (Connection reset by peer)")
+                )
+            )
+        )
+
+        assertFalse(LocalProbeEvaluator.isConnectionResetThrowable(null))
+        assertFalse(LocalProbeEvaluator.isConnectionResetThrowable(java.net.SocketException("Socket closed")))
+        assertFalse(LocalProbeEvaluator.isConnectionResetThrowable(java.net.SocketTimeoutException("connect timed out")))
+        assertFalse(LocalProbeEvaluator.isConnectionResetThrowable(java.net.ConnectException("Connection refused")))
+    }
 }
