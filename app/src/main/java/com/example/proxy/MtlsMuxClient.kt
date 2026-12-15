@@ -357,10 +357,38 @@ class MtlsMuxTunnelClient(
         ProxyTelemetryBus.log(
             LogLevel.PROTOCOL,
             "mTLS-TX",
-            "发送 CONNECTION -> $targetDesc (${token.take(8)})"
+            "[${profile.name}] 发送 CONNECTION -> $targetDesc (${token.take(8)})"
         )
 
-        stream
+        try {
+            val connected = withTimeout(TARGET_CONNECT_TIMEOUT_MS) {
+                connectDeferred.await()
+            }
+            if (!connected) {
+                active.removeStream(token, sendClose = false)
+                val tunnelReason = stream.peekBrokenReason()
+                if (tunnelReason != null) {
+                    throw IOException("服务端隧道已关闭重连: $tunnelReason")
+                }
+                val connectErr = stream.peekConnectFailureReason()
+                throw IOException(connectErr ?: "服务端返回 CONNECTION_ERROR ($targetDesc)")
+            }
+            stream.markConnectedInternal()
+            stream
+        } catch (timeout: TimeoutCancellationException) {
+            active.removeStream(token, sendClose = true)
+            throw SocketTimeoutException("等待服务端连接目标超时 ($targetDesc)")
+        } catch (ce: CancellationException) {
+            active.removeStream(token, sendClose = true)
+            val tunnelReason = stream.peekBrokenReason()
+            if (tunnelReason != null) {
+                throw IOException("服务端隧道已关闭重连: $tunnelReason", ce)
+            }
+            throw ce
+        } catch (t: Throwable) {
+            active.removeStream(token, sendClose = false)
+            throw t
+        }
     }
 
     override suspend fun testServerHandshake(timeoutMs: Int): Result<Long> = withContext(Dispatchers.IO) {
@@ -557,7 +585,7 @@ class MtlsMuxTunnelClient(
                 ProxyTelemetryBus.log(
                     LogLevel.PROTOCOL,
                     "mTLS-TX",
-                    "发送 CLOSE_CONNECTION -> $target (${token.take(8)})"
+                    "[${profile.name}] 发送 CLOSE_CONNECTION -> $target (${token.take(8)})"
                 )
                 enqueueFrame(Frame(type = FrameType.CLOSE_CONNECTION, token = token))
             }
@@ -580,8 +608,15 @@ class MtlsMuxTunnelClient(
                         out.flush()
                         val sentAt = System.currentTimeMillis()
                         lastWriteMs.set(sentAt)
-                        if (publishTunnelTelemetry && frame.type == FrameType.HEARTBEAT) {
-                            ProxyTelemetryBus.updateTunnelHeartbeatSent(profile.id, sentAt)
+                        if (frame.type == FrameType.HEARTBEAT) {
+                            if (publishTunnelTelemetry) {
+                                ProxyTelemetryBus.updateTunnelHeartbeatSent(profile.id, sentAt)
+                            }
+                            ProxyTelemetryBus.log(
+                                LogLevel.PROTOCOL,
+                                "mTLS-TX",
+                                "[${profile.name}] 发送心跳 HEARTBEAT -> ${profile.endpoint}"
+                            )
                         }
                     }
                 } catch (t: Throwable) {
@@ -605,6 +640,11 @@ class MtlsMuxTunnelClient(
                                 if (publishTunnelTelemetry) {
                                     ProxyTelemetryBus.updateTunnelHeartbeatReceived(profile.id, readAt)
                                 }
+                                ProxyTelemetryBus.log(
+                                    LogLevel.PROTOCOL,
+                                    "mTLS-RX",
+                                    "[${profile.name}] 收到服务端心跳 HEARTBEAT <- ${profile.endpoint}"
+                                )
                             }
                             FrameType.CONNECTION_SUCCESS -> {
                                 val target = streamTargets[frame.token] ?: "未知目标"
@@ -614,7 +654,7 @@ class MtlsMuxTunnelClient(
                                     ProxyTelemetryBus.log(
                                         LogLevel.PROTOCOL,
                                         "mTLS-RX",
-                                        "收到 CONNECTION_SUCCESS -> $target (${frame.token.take(8)})"
+                                        "[${profile.name}] 收到 CONNECTION_SUCCESS -> $target (${frame.token.take(8)})"
                                     )
                                     stream.markConnectedInternal()
                                     deferred.complete(true)
@@ -627,10 +667,12 @@ class MtlsMuxTunnelClient(
                                 ProxyTelemetryBus.log(
                                     LogLevel.WARN,
                                     "mTLS-RX",
-                                    "服务端拒绝目标建连 -> $target (${frame.token.take(8)})"
+                                    "[${profile.name}] 服务端拒绝目标建连 -> $target (${frame.token.take(8)})"
+                                )
+                                activeStreams.remove(frame.token)?.markConnectFailedInternal(
+                                    "服务端拒绝目标建连 ($target)"
                                 )
                                 pendingConnects.remove(frame.token)?.complete(false)
-                                activeStreams.remove(frame.token)?.markClosedInternal()
                             }
                             FrameType.TRANSFER_DATA -> {
                                 val stream = activeStreams[frame.token]
@@ -645,10 +687,12 @@ class MtlsMuxTunnelClient(
                                 ProxyTelemetryBus.log(
                                     LogLevel.PROTOCOL,
                                     "mTLS-RX",
-                                    "收到服务端 CLOSE_CONNECTION -> $target (${frame.token.take(8)})"
+                                    "[${profile.name}] 收到服务端 CLOSE_CONNECTION -> $target (${frame.token.take(8)})"
+                                )
+                                activeStreams.remove(frame.token)?.markConnectFailedInternal(
+                                    "服务端主动关闭目标连接 ($target)"
                                 )
                                 pendingConnects.remove(frame.token)?.complete(false)
-                                activeStreams.remove(frame.token)?.markClosedInternal()
                             }
                             FrameType.CONNECTION -> Unit
                         }
@@ -665,7 +709,7 @@ class MtlsMuxTunnelClient(
             heartbeatJob = parentScope.launch {
                 try {
                     while (isActive && alive.get()) {
-                        delay(1_000)
+                        delay(500)
                         val now = System.currentTimeMillis()
                         if (now - lastWriteMs.get() >= WRITE_IDLE_HEARTBEAT_MS &&
                             now - lastHeartbeatEnqueueMs.get() >= WRITE_IDLE_HEARTBEAT_MS
@@ -694,6 +738,9 @@ class MtlsMuxTunnelClient(
             if (!alive.compareAndSet(true, false)) return
             ProxyTelemetryBus.log(LogLevel.INFO, "mTLS", "[${profile.name}] 关闭复用通道: $reason")
             runCatching { onTunnelClosed?.invoke(reason) }
+            for ((_, stream) in activeStreams) {
+                stream.setBrokenReasonOnly(reason)
+            }
             for ((_, deferred) in pendingConnects) {
                 deferred.complete(false)
             }
@@ -729,6 +776,16 @@ class MtlsMuxTunnelClient(
         private var readTimeoutMs: Int = 0
         @Volatile
         private var brokenReason: String? = null
+        @Volatile
+        private var connectFailureReason: String? = null
+
+        fun peekBrokenReason(): String? = brokenReason
+
+        fun peekConnectFailureReason(): String? = connectFailureReason
+
+        fun setBrokenReasonOnly(reason: String) {
+            brokenReason = reason
+        }
 
         fun deliverUpstreamData(data: ByteArray) {
             if (closed.get() || data.isEmpty()) return
@@ -744,6 +801,11 @@ class MtlsMuxTunnelClient(
                 connectDeferred.cancel()
                 inboundChunks.close()
             }
+        }
+
+        fun markConnectFailedInternal(reason: String) {
+            connectFailureReason = reason
+            markClosedInternal()
         }
 
         fun markBrokenByTunnelInternal(reason: String) {
@@ -849,6 +911,7 @@ class MtlsMuxTunnelClient(
 
     companion object {
         private const val HANDSHAKE_TIMEOUT_MS = 12_000
+        const val TARGET_CONNECT_TIMEOUT_MS = 10_000L
         const val WRITE_IDLE_HEARTBEAT_MS = 20_000L
         const val CHANNEL_READ_IDLE_TIMEOUT_MS = 60_000L
         private const val RECONNECT_AFTER_DROP_GRACE_MS = 400L

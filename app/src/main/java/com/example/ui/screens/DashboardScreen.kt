@@ -384,11 +384,21 @@ private fun ServerTunnelStatusStrip(
                 append(tunnel.tlsProtocol)
                 append(" · ")
             }
-            val hbMs = tunnel.lastHeartbeatReceivedMillis ?: tunnel.lastHeartbeatSentMillis
-            if (hbMs != null) {
-                append("最近心跳 ${timeFormatter.format(Date(hbMs))}")
-            } else {
-                append("20s 心跳 / 60s 读超时重连")
+            val sentMs = tunnel.lastHeartbeatSentMillis
+            val recvMs = tunnel.lastHeartbeatReceivedMillis
+            when {
+                sentMs != null && recvMs != null -> {
+                    append("发心跳 ${timeFormatter.format(Date(sentMs))} · 收心跳 ${timeFormatter.format(Date(recvMs))}")
+                }
+                recvMs != null -> {
+                    append("最近收心跳 ${timeFormatter.format(Date(recvMs))}")
+                }
+                sentMs != null -> {
+                    append("最近发心跳 ${timeFormatter.format(Date(sentMs))}")
+                }
+                else -> {
+                    append("20s 心跳 / 60s 读超时重连")
+                }
             }
         } else if (!tunnel.errorMessage.isNullOrBlank()) {
             append(tunnel.errorMessage)

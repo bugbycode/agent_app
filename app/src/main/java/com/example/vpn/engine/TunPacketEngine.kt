@@ -1823,7 +1823,7 @@ class TunPacketEngine(
                             dstIp = key.srcIp,
                             srcPort = key.dstPort,
                             dstPort = key.srcPort,
-                            seqNum = serverSeq.get(),
+                            seqNum = if (established.get()) serverSeq.get() else 0L,
                             ackNum = clientNextSeq.get()
                         )
                     }
