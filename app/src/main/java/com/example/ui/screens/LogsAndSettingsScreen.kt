@@ -76,7 +76,10 @@ private val CONNECTION_LOG_TAGS = setOf(
     "分流探测",
     "断开",
     "TCP",
-    "TUN"
+    "TUN",
+    "TUNNEL",
+    "mTLS",
+    "VPN"
 ) + RouteOutcome.entries.map { it.label }.toSet()
 
 @Composable

@@ -18,8 +18,10 @@ import com.example.model.RouteTraceRecord
 import com.example.model.RoutingRule
 import com.example.model.RoutingRuleAction
 import com.example.model.TrafficSnapshot
+import com.example.model.TunnelSnapshot
 import com.example.proxy.ProxyClientFactory
 import com.example.proxy.ProxyTelemetryBus
+import com.example.proxy.ProxyTunnelManager
 import com.example.proxy.RoutingRuleMatcher
 import com.example.vpn.ProxyVpnService
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -41,6 +43,7 @@ data class ProxyUiState(
     val routingRules: List<RoutingRule> = emptyList(),
     val routeRecords: List<RouteTraceRecord> = emptyList(),
     val traffic: TrafficSnapshot = TrafficSnapshot(),
+    val tunnels: Map<String, TunnelSnapshot> = emptyMap(),
     val logs: List<ProxyLogEntry> = emptyList(),
     val testingServerIds: Set<String> = emptySet(),
     val testFeedback: String? = null,
@@ -48,6 +51,9 @@ data class ProxyUiState(
 ) {
     val activeServer: ProxyServerProfile?
         get() = servers.firstOrNull { it.id == activeServerId } ?: servers.firstOrNull()
+
+    val activeTunnel: TunnelSnapshot
+        get() = activeServer?.let { tunnels[it.id] } ?: TunnelSnapshot()
 }
 
 sealed interface VpnUiEvent {
@@ -73,6 +79,7 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
         repository.routingRulesFlow,
         ProxyTelemetryBus.routeRecords,
         ProxyTelemetryBus.traffic,
+        ProxyTelemetryBus.tunnels,
         ProxyTelemetryBus.logs,
         testingIds,
         testFeedback,
@@ -86,10 +93,11 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
             routingRules = values[3] as List<RoutingRule>,
             routeRecords = values[4] as List<RouteTraceRecord>,
             traffic = values[5] as TrafficSnapshot,
-            logs = values[6] as List<ProxyLogEntry>,
-            testingServerIds = values[7] as Set<String>,
-            testFeedback = values[8] as String?,
-            hasAttemptedAutoConnect = values[9] as Boolean
+            tunnels = values[6] as Map<String, TunnelSnapshot>,
+            logs = values[7] as List<ProxyLogEntry>,
+            testingServerIds = values[8] as Set<String>,
+            testFeedback = values[9] as String?,
+            hasAttemptedAutoConnect = values[10] as Boolean
         )
     }.stateIn(
         scope = viewModelScope,
@@ -98,6 +106,7 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     init {
+        ProxyTunnelManager.initialize(application)
         attemptAutoConnectOnLaunch()
     }
 
@@ -211,10 +220,22 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val wasActive = uiState.value.activeServerId == serverId
             repository.deleteServer(serverId)
-            if (wasActive && uiState.value.traffic.status == ConnectionStatus.CONNECTED) {
-                ProxyVpnService.stop(getApplication())
+            val nextActive = repository.getActiveServer()
+            val vpnRunning = uiState.value.traffic.status == ConnectionStatus.CONNECTED ||
+                uiState.value.traffic.status == ConnectionStatus.CONNECTING
+            if (wasActive && vpnRunning) {
+                if (nextActive != null) {
+                    ProxyVpnService.start(getApplication())
+                } else {
+                    ProxyVpnService.stop(getApplication())
+                }
             }
         }
+    }
+
+    fun reconnectTunnel(serverId: String? = null) {
+        val targetId = serverId ?: uiState.value.activeServer?.id ?: return
+        ProxyTunnelManager.forceReconnect(targetId)
     }
 
     fun testServerHandshake(profile: ProxyServerProfile) {

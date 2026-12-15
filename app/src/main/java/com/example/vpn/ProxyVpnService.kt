@@ -24,6 +24,7 @@ import com.example.model.ConnectionStatus
 import com.example.model.LogLevel
 import com.example.model.ProxyServerProfile
 import com.example.proxy.ProxyTelemetryBus
+import com.example.proxy.ProxyTunnelManager
 import com.example.vpn.engine.TunPacketEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -37,6 +38,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.net.Inet4Address
+import java.net.Socket
 
 class ProxyVpnService : VpnService() {
 
@@ -53,9 +55,12 @@ class ProxyVpnService : VpnService() {
     private var notificationJob: Job? = null
     private var routingObserverJob: Job? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile
+    private var vpnSocketProtector: ((Socket) -> Boolean)? = null
 
     override fun onCreate() {
         super.onCreate()
+        ProxyTunnelManager.initialize(applicationContext)
         createNotificationChannel()
     }
 
@@ -135,6 +140,11 @@ class ProxyVpnService : VpnService() {
                 ?: throw IllegalStateException("系统未能创建 TUN 接口（请确认已授予 VPN 权限）")
 
             tunInterface = fd
+            val protector: (Socket) -> Boolean = { socket -> protect(socket) }
+            vpnSocketProtector = protector
+            ProxyTunnelManager.attachVpnProtector(selfDisallowed, protector)
+            val sharedClient = ProxyTunnelManager.borrowActiveClient(profile)
+
             val engine = TunPacketEngine(
                 vpnService = this,
                 tunFd = fd,
@@ -143,6 +153,7 @@ class ProxyVpnService : VpnService() {
                 initialRules = initialRules,
                 initialLocalDnsServers = detectedLocalDns,
                 selfDisallowed = selfDisallowed,
+                sharedProxyClient = sharedClient,
                 onAutoRouteResolved = { pattern, action, note ->
                     repository.saveAutoDetectedRule(pattern, action, note)
                 }
@@ -306,6 +317,8 @@ class ProxyVpnService : VpnService() {
     }
 
     private fun stopTunnelResourcesOnly() {
+        vpnSocketProtector?.let { ProxyTunnelManager.detachVpnProtector(it) }
+        vpnSocketProtector = null
         networkCallback?.let { cb ->
             val cm = getSystemService(ConnectivityManager::class.java)
             runCatching { cm?.unregisterNetworkCallback(cb) }
@@ -323,7 +336,7 @@ class ProxyVpnService : VpnService() {
 
     private fun stopVpnTunnel() {
         stopTunnelResourcesOnly()
-        ProxyTelemetryBus.log(LogLevel.INFO, "VPN", "代理已断开")
+        ProxyTelemetryBus.log(LogLevel.INFO, "VPN", "已停止流量接管（服务端后台隧道继续保持连接）")
         ProxyTelemetryBus.setDisconnected(null)
     }
 

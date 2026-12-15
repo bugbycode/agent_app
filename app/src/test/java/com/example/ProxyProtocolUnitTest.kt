@@ -2,6 +2,8 @@ package com.example
 
 import com.example.data.ProxyConfigRepository
 import com.example.model.DefaultRoutingMode
+import com.example.model.ProxyProtocol
+import com.example.model.ProxyServerProfile
 import com.example.model.RoutingRule
 import com.example.model.RoutingRuleAction
 import com.example.proxy.BugByCodeCodec
@@ -10,6 +12,8 @@ import com.example.proxy.BugByCodeCodec.FrameType
 import com.example.proxy.DnsPacketParser
 import com.example.proxy.HttpConnectTunnelClient
 import com.example.proxy.LocalProbeEvaluator
+import com.example.proxy.MtlsMuxTunnelClient
+import com.example.proxy.ProxyTunnelManager
 import com.example.proxy.RoutingRuleMatcher
 import com.example.proxy.Socks5TunnelClient
 import com.example.vpn.packet.IpPacketCodec
@@ -893,4 +897,101 @@ class ProxyProtocolUnitTest {
         assertEquals(RoutingRuleAction.DIRECT, verifiedDirect.action)
         assertTrue(verifiedDirect.autoDetected)
     }
+
+    @Test
+    fun `tunnel keepalive aligns with 20s heartbeat 60s read idle and backoff`() {
+        assertEquals(20_000L, MtlsMuxTunnelClient.WRITE_IDLE_HEARTBEAT_MS)
+        assertEquals(60_000L, MtlsMuxTunnelClient.CHANNEL_READ_IDLE_TIMEOUT_MS)
+        assertEquals(400L, MtlsMuxTunnelClient.computeReconnectBackoffMs(0))
+        assertEquals(2_000L, MtlsMuxTunnelClient.computeReconnectBackoffMs(1))
+        assertEquals(4_000L, MtlsMuxTunnelClient.computeReconnectBackoffMs(2))
+        assertEquals(8_000L, MtlsMuxTunnelClient.computeReconnectBackoffMs(3))
+        assertEquals(16_000L, MtlsMuxTunnelClient.computeReconnectBackoffMs(4))
+        assertEquals(30_000L, MtlsMuxTunnelClient.computeReconnectBackoffMs(5))
+        assertEquals(30_000L, MtlsMuxTunnelClient.computeReconnectBackoffMs(10))
+    }
+
+    @Test
+    fun `tunnel spec ignores latency and name updates but detects endpoint or cert changes`() {
+        val base = ProxyServerProfile(
+            id = "node-1",
+            name = "Server A",
+            protocol = ProxyProtocol.MTLS_MUX,
+            host = "192.168.1.10",
+            port = 8443,
+            clientCertPath = "",
+            clientCertPassword = "changeit"
+        )
+        val sameConnWithLatencyAndRename = base.copy(name = "Server A Renamed", latencyMs = 28L)
+        assertEquals(
+            ProxyTunnelManager.TunnelSpec.fromProfile(base),
+            ProxyTunnelManager.TunnelSpec.fromProfile(sameConnWithLatencyAndRename)
+        )
+
+        val changedPort = base.copy(port = 9443)
+        assertFalse(
+            ProxyTunnelManager.TunnelSpec.fromProfile(base) ==
+                ProxyTunnelManager.TunnelSpec.fromProfile(changedPort)
+        )
+    }
+
+    @Test
+    fun `telemetry bus tracks and removes per-node tunnel states independently`() {
+        val nodeA = ProxyServerProfile(
+            id = "node-a",
+            name = "Node A",
+            protocol = ProxyProtocol.MTLS_MUX,
+            host = "10.0.0.10",
+            port = 8443
+        )
+        val nodeB = ProxyServerProfile(
+            id = "node-b",
+            name = "Node B",
+            protocol = ProxyProtocol.MTLS_MUX,
+            host = "10.0.0.20",
+            port = 9443
+        )
+
+        com.example.proxy.ProxyTelemetryBus.retainTunnelStates(emptySet())
+        com.example.proxy.ProxyTelemetryBus.setTunnelConnected(
+            profile = nodeA,
+            tlsProtocol = "TLSv1.3",
+            statusMessage = "已连接 A"
+        )
+        com.example.proxy.ProxyTelemetryBus.setTunnelConnecting(profile = nodeB, attempt = 0)
+
+        assertEquals(
+            com.example.model.TunnelConnectionStatus.CONNECTED,
+            com.example.proxy.ProxyTelemetryBus.tunnels.value["node-a"]?.status
+        )
+        assertEquals(
+            com.example.model.TunnelConnectionStatus.CONNECTING,
+            com.example.proxy.ProxyTelemetryBus.tunnels.value["node-b"]?.status
+        )
+
+        com.example.proxy.ProxyTelemetryBus.setTunnelReconnecting(
+            profile = nodeB,
+            attempt = 2,
+            statusMessage = "重连 B",
+            errorMessage = "timeout"
+        )
+        assertEquals(
+            com.example.model.TunnelConnectionStatus.CONNECTED,
+            com.example.proxy.ProxyTelemetryBus.tunnels.value["node-a"]?.status
+        )
+        assertEquals(
+            com.example.model.TunnelConnectionStatus.RECONNECTING,
+            com.example.proxy.ProxyTelemetryBus.tunnels.value["node-b"]?.status
+        )
+
+        com.example.proxy.ProxyTelemetryBus.removeTunnelState("node-b")
+        assertNull(com.example.proxy.ProxyTelemetryBus.tunnels.value["node-b"])
+        assertEquals(
+            com.example.model.TunnelConnectionStatus.CONNECTED,
+            com.example.proxy.ProxyTelemetryBus.tunnels.value["node-a"]?.status
+        )
+
+        com.example.proxy.ProxyTelemetryBus.retainTunnelStates(emptySet())
+    }
 }
+

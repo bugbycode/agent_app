@@ -93,9 +93,9 @@ fun ConnectionOrbButton(
     }
 
     val labelText = when (status) {
-        ConnectionStatus.CONNECTED -> "点击断开"
-        ConnectionStatus.CONNECTING -> "握手中..."
-        ConnectionStatus.ERROR -> "重试连接"
+        ConnectionStatus.CONNECTED -> "关闭代理"
+        ConnectionStatus.CONNECTING -> "接管中..."
+        ConnectionStatus.ERROR -> "重试代理"
         ConnectionStatus.DISCONNECTED -> "开启代理"
     }
 

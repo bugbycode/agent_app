@@ -15,6 +15,7 @@ import com.example.proxy.ProxyClientFactory
 import com.example.proxy.ProxyStream
 import com.example.proxy.ProxyTelemetryBus
 import com.example.proxy.ProxyTunnelClient
+import com.example.proxy.ProxyTunnelManager
 import com.example.proxy.RoutingRuleMatcher
 import com.example.proxy.SocketProxyStream
 import com.example.vpn.packet.IpPacketCodec
@@ -57,6 +58,7 @@ class TunPacketEngine(
     initialRules: List<RoutingRule> = emptyList(),
     initialLocalDnsServers: List<String> = emptyList(),
     private val selfDisallowed: Boolean = false,
+    sharedProxyClient: ProxyTunnelClient? = null,
     private val onAutoRouteResolved: (suspend (pattern: String, action: RoutingRuleAction, note: String) -> Unit)? = null
 ) {
     private enum class ProbeDecision {
@@ -84,7 +86,8 @@ class TunPacketEngine(
     }
 
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + engineExceptionHandler)
-    private val proxyClient: ProxyTunnelClient = ProxyClientFactory.create(profile)
+    private val ownsProxyClient: Boolean = sharedProxyClient == null
+    private val proxyClient: ProxyTunnelClient = sharedProxyClient ?: ProxyClientFactory.create(profile)
     private val running = AtomicBoolean(false)
     private val ipIdGenerator = AtomicInteger(1)
     private val sessionIdGenerator = AtomicLong(1L)
@@ -117,6 +120,11 @@ class TunPacketEngine(
     private val pendingInheritedProxyKeys = ConcurrentHashMap.newKeySet<String>()
     private val inflightProbes = ConcurrentHashMap<String, CompletableDeferred<ProbeDecision>>()
     private val seenCacheEpoch = AtomicLong(ProxyTelemetryBus.probeCacheEpoch.get())
+    private val tunnelClosedListener: (String, String) -> Unit = { serverId, reason ->
+        if (serverId == profile.id) {
+            closeProxyNodeSessions(reason)
+        }
+    }
 
     private data class FlowKey(
         val srcIp: Int,
@@ -273,6 +281,9 @@ class TunPacketEngine(
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
+        if (!ownsProxyClient) {
+            ProxyTunnelManager.registerTunnelClosedListener(tunnelClosedListener)
+        }
 
         val dnsSummary = formatDnsSummary(localNicDnsServers)
         ProxyTelemetryBus.setActiveDnsSummary(dnsSummary)
@@ -318,7 +329,7 @@ class TunPacketEngine(
                     for ((key, session) in tcpSessions) {
                         if (session.lastActiveMs.get() < cutoff || session.isClosed.get()) {
                             tcpSessions.remove(key)
-                            session.close("会话空闲超时关闭 (90s)", isError = false)
+                            session.close("会话空闲超时关闭 (300s)", isError = false)
                         }
                     }
                 }
@@ -359,14 +370,35 @@ class TunPacketEngine(
 
     fun stop() {
         if (!running.compareAndSet(true, false)) return
+        ProxyTunnelManager.unregisterTunnelClosedListener(tunnelClosedListener)
         ProxyTelemetryBus.log(LogLevel.INFO, "ENGINE", "正在停止 TUN 引擎，清理 ${tcpSessions.size} 个活跃会话")
         for ((_, session) in tcpSessions) {
             session.close("代理服务停止断开", isError = false)
         }
         tcpSessions.clear()
-        proxyClient.shutdown()
+        if (ownsProxyClient) {
+            proxyClient.shutdown()
+        }
         tunWriteChannel.close()
         engineScope.cancel()
+    }
+
+    fun closeProxyNodeSessions(reason: String) {
+        if (!running.get()) return
+        var closedCount = 0
+        for ((key, session) in tcpSessions) {
+            if (session.isUsingProxyNode() && tcpSessions.remove(key, session)) {
+                session.abortWithRst("隧道关闭重连: $reason")
+                closedCount++
+            }
+        }
+        if (closedCount > 0) {
+            ProxyTelemetryBus.log(
+                LogLevel.INFO,
+                "ENGINE",
+                "隧道关闭重连 ($reason)，已关闭 $closedCount 个当前代理节点浏览器会话"
+            )
+        }
     }
 
     private fun sendToTun(packet: ByteArray) {
@@ -606,7 +638,8 @@ class TunPacketEngine(
         dstIp: Int,
         dstHost: String,
         dstPort: Int,
-        onAttemptOutcome: (RouteOutcome) -> Unit
+        onAttemptOutcome: (RouteOutcome) -> Unit,
+        onUsingProxyNodeChanged: (Boolean) -> Unit
     ): RoutedStreamResult {
         val domain = ProxyTelemetryBus.lookupDomainByIp(dstIp)
         val targetLabel = domain ?: dstHost
@@ -687,7 +720,8 @@ class TunPacketEngine(
                             dstHost = dstHost,
                             dstPort = dstPort,
                             cacheKey = cacheKey,
-                            localErr = localErr
+                            localErr = localErr,
+                            onUsingProxyNodeChanged = onUsingProxyNodeChanged
                         )
                     } else {
                         throw localErr
@@ -696,6 +730,7 @@ class TunPacketEngine(
             }
             RoutingRuleAction.PROXY -> {
                 onAttemptOutcome(RouteOutcome.RULE_PROXY)
+                onUsingProxyNodeChanged(true)
                 val reason = when {
                     inheritedRootDomain != null ->
                         "同主域名($inheritedRootDomain)免探测 · 自动走远程转发 (${profile.protocol.displayName})"
@@ -740,7 +775,8 @@ class TunPacketEngine(
                     dstPort = dstPort,
                     dstIp = dstIp,
                     hasLockedOrManualRule = hasLockedOrManualRule,
-                    onAttemptOutcome = onAttemptOutcome
+                    onAttemptOutcome = onAttemptOutcome,
+                    onUsingProxyNodeChanged = onUsingProxyNodeChanged
                 )
                 RoutedStreamResult(
                     stream = probeRes.stream,
@@ -795,7 +831,8 @@ class TunPacketEngine(
         dstPort: Int,
         dstIp: Int,
         hasLockedOrManualRule: Boolean,
-        onAttemptOutcome: (RouteOutcome) -> Unit
+        onAttemptOutcome: (RouteOutcome) -> Unit,
+        onUsingProxyNodeChanged: (Boolean) -> Unit
     ): ProbeOpenResult {
         val latestEpoch = ProxyTelemetryBus.probeCacheEpoch.get()
         if (seenCacheEpoch.getAndSet(latestEpoch) != latestEpoch) {
@@ -817,6 +854,7 @@ class TunPacketEngine(
                 dstHost = dstHost,
                 dstPort = dstPort,
                 onAttemptOutcome = onAttemptOutcome,
+                onUsingProxyNodeChanged = onUsingProxyNodeChanged,
                 fromConcurrentReuse = false
             )
         }
@@ -840,6 +878,7 @@ class TunPacketEngine(
                 dstHost = dstHost,
                 dstPort = dstPort,
                 onAttemptOutcome = onAttemptOutcome,
+                onUsingProxyNodeChanged = onUsingProxyNodeChanged,
                 fromConcurrentReuse = true
             )
         }
@@ -864,6 +903,7 @@ class TunPacketEngine(
                 dstHost = dstHost,
                 dstPort = dstPort,
                 onAttemptOutcome = onAttemptOutcome,
+                onUsingProxyNodeChanged = onUsingProxyNodeChanged,
                 fromConcurrentReuse = true
             )
         }
@@ -884,6 +924,7 @@ class TunPacketEngine(
             }
             if (lateInheritedRoot != null) {
                 onAttemptOutcome(RouteOutcome.RULE_PROXY)
+                onUsingProxyNodeChanged(true)
                 ProxyTelemetryBus.log(
                     LogLevel.PROTOCOL,
                     "分流探测",
@@ -936,6 +977,7 @@ class TunPacketEngine(
 
             val localReason = (localProbe as LocalProbeOutcome.Unreachable).reason
             onAttemptOutcome(RouteOutcome.AUTO_PROXY)
+            onUsingProxyNodeChanged(true)
             ProxyTelemetryBus.log(
                 LogLevel.INFO,
                 "分流探测",
@@ -968,6 +1010,7 @@ class TunPacketEngine(
                 )
             }
 
+            onUsingProxyNodeChanged(false)
             // Step 3: Both unreachable -> ensure no PROXY lock is kept and revert auto rule to AUTO so next attempt still probes local first
             probeCache.remove(cacheKey)
             persistAutoRule(
@@ -1107,10 +1150,12 @@ class TunPacketEngine(
         dstHost: String,
         dstPort: Int,
         cacheKey: String,
-        localErr: Throwable
+        localErr: Throwable,
+        onUsingProxyNodeChanged: (Boolean) -> Unit
     ): RoutedStreamResult {
         probeCache.remove(cacheKey)
         val failReason = describeProbeException(localErr)
+        onUsingProxyNodeChanged(true)
         val remoteAttempt = runCatching {
             proxyClient.openStream(
                 targetHost = targetLabel,
@@ -1142,6 +1187,7 @@ class TunPacketEngine(
                 pendingRemoteNote = "正式访问本地不可达($failReason)"
             )
         } else {
+            onUsingProxyNodeChanged(false)
             ProxyTelemetryBus.log(
                 LogLevel.WARN,
                 "分流探测",
@@ -1162,6 +1208,7 @@ class TunPacketEngine(
         dstHost: String,
         dstPort: Int,
         onAttemptOutcome: (RouteOutcome) -> Unit,
+        onUsingProxyNodeChanged: (Boolean) -> Unit,
         fromConcurrentReuse: Boolean
     ): ProbeOpenResult {
         val prefix = if (fromConcurrentReuse) "非首次探测 · 复用并发探测" else "非首次探测 · 命中探测缓存"
@@ -1196,6 +1243,7 @@ class TunPacketEngine(
                     val failReason = describeProbeException(localErr)
                     val cacheKey = "$targetLabel:$dstPort"
                     probeCache.remove(cacheKey)
+                    onUsingProxyNodeChanged(true)
                     val remoteAttempt = runCatching {
                         proxyClient.openStream(
                             targetHost = targetLabel,
@@ -1225,6 +1273,7 @@ class TunPacketEngine(
                             pendingRemoteNote = "正式访问本地不可达($failReason)"
                         )
                     } else {
+                        onUsingProxyNodeChanged(false)
                         persistAutoRule(
                             cacheKey,
                             RoutingRuleAction.AUTO,
@@ -1236,6 +1285,7 @@ class TunPacketEngine(
             }
             ProbeDecision.REMOTE_PROXY -> {
                 onAttemptOutcome(RouteOutcome.AUTO_PROXY)
+                onUsingProxyNodeChanged(true)
                 val cacheKey = "$targetLabel:$dstPort"
                 val alreadyVerified = probeCache[cacheKey] == ProbeDecision.REMOTE_PROXY
                 val stream = runCatching {
@@ -1245,6 +1295,7 @@ class TunPacketEngine(
                         socketProtector = { protectSocket(it) }
                     )
                 }.getOrElse { err ->
+                    onUsingProxyNodeChanged(false)
                     if (!alreadyVerified) {
                         probeCache.remove(cacheKey)
                         persistAutoRule(
@@ -1379,10 +1430,13 @@ class TunPacketEngine(
         private val serverSeq = AtomicLong((System.nanoTime() and 0x7FFFFFFFL))
         private val established = AtomicBoolean(false)
         private val appSentFin = AtomicBoolean(false)
+        private val usesProxyNode = AtomicBoolean(false)
         private val sessionBytesUp = AtomicLong(0L)
         private val sessionBytesDown = AtomicLong(0L)
         val isClosed = AtomicBoolean(false)
         val lastActiveMs = AtomicLong(startedAtMs)
+
+        fun isUsingProxyNode(): Boolean = usesProxyNode.get()
 
         @Volatile
         private var currentOutcomeLabel: String = "待决策"
@@ -1407,7 +1461,8 @@ class TunPacketEngine(
                         dstIp = key.dstIp,
                         dstHost = dstHost,
                         dstPort = key.dstPort,
-                        onAttemptOutcome = { currentOutcomeLabel = it.label }
+                        onAttemptOutcome = { currentOutcomeLabel = it.label },
+                        onUsingProxyNodeChanged = { usesProxyNode.set(it) }
                     )
 
                     if (isClosed.get()) {
@@ -1616,6 +1671,7 @@ class TunPacketEngine(
                             pendingLocalVerification.set(false)
                             runCatching { activeStream.close() }
                             probeCache.remove(routed.cacheKey)
+                            usesProxyNode.set(true)
 
                             val remoteAttempt = runCatching {
                                 proxyClient.openStream(
@@ -1826,6 +1882,32 @@ class TunPacketEngine(
             sendToTun(ackPkt)
         }
 
+        fun abortWithRst(reason: String) {
+            if (!isClosed.compareAndSet(false, true)) return
+            val rstSeq = if (established.get()) serverSeq.get() else 0L
+            sendRst(
+                srcIp = key.dstIp,
+                dstIp = key.srcIp,
+                srcPort = key.dstPort,
+                dstPort = key.srcPort,
+                seqNum = rstSeq,
+                ackNum = clientNextSeq.get()
+            )
+            ProxyTelemetryBus.onTcpSessionClosed()
+            val elapsedMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L)
+            ProxyTelemetryBus.log(
+                LogLevel.WARN,
+                "断开",
+                "#${sessionId} 断开连接 <- $displayTarget:${key.dstPort} [源端口:${key.srcPort}] | " +
+                    "方式: $currentOutcomeLabel | 原因: $reason | " +
+                    "耗时 ${formatElapsedMs(elapsedMs)} | ↑${formatByteCount(sessionBytesUp.get())} ↓${formatByteCount(sessionBytesDown.get())}"
+            )
+            outboundToProxy.close()
+            runCatching { upstreamStream?.close() }
+            upstreamStream = null
+            sessionJob?.cancel()
+        }
+
         fun close(reason: String = "会话结束", isError: Boolean = false) {
             if (!isClosed.compareAndSet(false, true)) return
             ProxyTelemetryBus.onTcpSessionClosed()
@@ -1845,8 +1927,8 @@ class TunPacketEngine(
     }
 
     companion object {
-        private const val SESSION_IDLE_TIMEOUT_MS = 90_000L
-        private const val LOCAL_PROBE_TIMEOUT_MS = 2_200
+        private const val SESSION_IDLE_TIMEOUT_MS = 300_000L
+        private const val LOCAL_PROBE_TIMEOUT_MS = 1_800
         private const val LOCAL_CONNECT_TIMEOUT_MS = 5_000
         private const val LOCAL_TLS_FIRST_RESPONSE_TIMEOUT_MS = 2_500L
         private const val LOCAL_FIRST_RESPONSE_TIMEOUT_MS = 4_000L

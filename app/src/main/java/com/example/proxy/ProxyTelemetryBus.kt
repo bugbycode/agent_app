@@ -4,9 +4,12 @@ import com.example.model.ConnectionStatus
 import com.example.model.LogLevel
 import com.example.model.ProxyLogEntry
 import com.example.model.ProxyProtocol
+import com.example.model.ProxyServerProfile
 import com.example.model.RouteOutcome
 import com.example.model.RouteTraceRecord
 import com.example.model.TrafficSnapshot
+import com.example.model.TunnelConnectionStatus
+import com.example.model.TunnelSnapshot
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -16,11 +19,14 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 object ProxyTelemetryBus {
-    private const val MAX_LOG_ENTRIES = 2000
+    private const val MAX_LOG_ENTRIES = 500
     private const val MAX_ROUTE_RECORDS = 120
 
     private val _traffic = MutableStateFlow(TrafficSnapshot())
     val traffic: StateFlow<TrafficSnapshot> = _traffic.asStateFlow()
+
+    private val _tunnels = MutableStateFlow<Map<String, TunnelSnapshot>>(emptyMap())
+    val tunnels: StateFlow<Map<String, TunnelSnapshot>> = _tunnels.asStateFlow()
 
     private val _logs = MutableStateFlow<List<ProxyLogEntry>>(emptyList())
     val logs: StateFlow<List<ProxyLogEntry>> = _logs.asStateFlow()
@@ -90,6 +96,159 @@ object ProxyTelemetryBus {
     fun setActiveDnsSummary(summary: String) {
         val clean = summary.trim().ifBlank { "本地网卡默认" }
         _traffic.update { it.copy(activeDnsSummary = clean) }
+    }
+
+    fun setTunnelIdle(
+        serverId: String,
+        serverName: String = "",
+        endpoint: String = "",
+        protocol: ProxyProtocol? = null,
+        statusMessage: String = "尚未配置代理节点",
+        errorMessage: String? = null
+    ) {
+        if (serverId.isBlank()) return
+        _tunnels.update { current ->
+            current + (
+                serverId to TunnelSnapshot(
+                    status = if (errorMessage != null) TunnelConnectionStatus.ERROR else TunnelConnectionStatus.DISCONNECTED,
+                    serverId = serverId,
+                    serverName = serverName,
+                    endpoint = endpoint,
+                    protocol = protocol,
+                    statusMessage = statusMessage,
+                    errorMessage = errorMessage
+                )
+            )
+        }
+    }
+
+    fun removeTunnelState(serverId: String) {
+        _tunnels.update { current ->
+            if (current.containsKey(serverId)) current - serverId else current
+        }
+    }
+
+    fun retainTunnelStates(validServerIds: Set<String>) {
+        _tunnels.update { current ->
+            current.filterKeys { it in validServerIds }
+        }
+    }
+
+    fun setTunnelConnecting(
+        profile: ProxyServerProfile,
+        attempt: Int = 0,
+        statusMessage: String = if (attempt > 0) {
+            "正在重连服务端 ${profile.endpoint} (第 ${attempt + 1} 次)..."
+        } else {
+            "正在连接服务端 ${profile.endpoint}..."
+        }
+    ) {
+        _tunnels.update { current ->
+            val prev = current[profile.id]
+            val updated = TunnelSnapshot(
+                status = if (attempt > 0) TunnelConnectionStatus.RECONNECTING else TunnelConnectionStatus.CONNECTING,
+                serverId = profile.id,
+                serverName = profile.name,
+                endpoint = profile.endpoint,
+                protocol = profile.protocol,
+                reconnectAttempt = attempt,
+                statusMessage = statusMessage,
+                errorMessage = if (attempt > 0) prev?.errorMessage else null
+            )
+            current + (profile.id to updated)
+        }
+    }
+
+    fun setTunnelConnected(
+        profile: ProxyServerProfile,
+        tlsProtocol: String = "",
+        statusMessage: String
+    ) {
+        _tunnels.update { current ->
+            val prev = current[profile.id]
+            val now = System.currentTimeMillis()
+            val updated = TunnelSnapshot(
+                status = TunnelConnectionStatus.CONNECTED,
+                serverId = profile.id,
+                serverName = profile.name,
+                endpoint = profile.endpoint,
+                protocol = profile.protocol,
+                tlsProtocol = tlsProtocol,
+                connectedSinceMillis = prev?.connectedSinceMillis ?: now,
+                lastHeartbeatSentMillis = prev?.lastHeartbeatSentMillis,
+                lastHeartbeatReceivedMillis = prev?.lastHeartbeatReceivedMillis,
+                reconnectAttempt = 0,
+                statusMessage = statusMessage,
+                errorMessage = null
+            )
+            current + (profile.id to updated)
+        }
+    }
+
+    fun setTunnelReconnecting(
+        profile: ProxyServerProfile,
+        attempt: Int,
+        statusMessage: String,
+        errorMessage: String? = null
+    ) {
+        _tunnels.update { current ->
+            val prev = current[profile.id]
+            val updated = TunnelSnapshot(
+                status = TunnelConnectionStatus.RECONNECTING,
+                serverId = profile.id,
+                serverName = profile.name,
+                endpoint = profile.endpoint,
+                protocol = profile.protocol,
+                reconnectAttempt = attempt,
+                statusMessage = statusMessage,
+                errorMessage = errorMessage ?: prev?.errorMessage
+            )
+            current + (profile.id to updated)
+        }
+    }
+
+    fun setTunnelError(
+        profile: ProxyServerProfile,
+        attempt: Int,
+        statusMessage: String,
+        errorMessage: String
+    ) {
+        _tunnels.update { current ->
+            current + (
+                profile.id to TunnelSnapshot(
+                    status = TunnelConnectionStatus.ERROR,
+                    serverId = profile.id,
+                    serverName = profile.name,
+                    endpoint = profile.endpoint,
+                    protocol = profile.protocol,
+                    reconnectAttempt = attempt,
+                    statusMessage = statusMessage,
+                    errorMessage = errorMessage
+                )
+            )
+        }
+    }
+
+    fun updateTunnelHeartbeatSent(serverId: String, timestampMs: Long = System.currentTimeMillis()) {
+        _tunnels.update { current ->
+            val existing = current[serverId] ?: return@update current
+            current + (serverId to existing.copy(lastHeartbeatSentMillis = timestampMs))
+        }
+    }
+
+    fun updateTunnelHeartbeatReceived(serverId: String, timestampMs: Long = System.currentTimeMillis()) {
+        _tunnels.update { current ->
+            val existing = current[serverId] ?: return@update current
+            current + (serverId to existing.copy(lastHeartbeatReceivedMillis = timestampMs))
+        }
+    }
+
+    fun updateTunnelServerName(serverId: String, serverName: String) {
+        _tunnels.update { current ->
+            val existing = current[serverId] ?: return@update current
+            if (existing.serverName == serverName) return@update current
+            current + (serverId to existing.copy(serverName = serverName))
+        }
     }
 
     fun addBytesUp(delta: Long) {

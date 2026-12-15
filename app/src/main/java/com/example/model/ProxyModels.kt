@@ -102,6 +102,29 @@ data class ProxySettings(
     val defaultRoutingMode: DefaultRoutingMode = DefaultRoutingMode.AUTO_PROBE_LOCAL_FIRST
 )
 
+enum class TunnelConnectionStatus {
+    DISCONNECTED,
+    CONNECTING,
+    CONNECTED,
+    RECONNECTING,
+    ERROR
+}
+
+data class TunnelSnapshot(
+    val status: TunnelConnectionStatus = TunnelConnectionStatus.DISCONNECTED,
+    val serverId: String = "",
+    val serverName: String = "",
+    val endpoint: String = "",
+    val protocol: ProxyProtocol? = null,
+    val tlsProtocol: String = "",
+    val connectedSinceMillis: Long? = null,
+    val lastHeartbeatSentMillis: Long? = null,
+    val lastHeartbeatReceivedMillis: Long? = null,
+    val reconnectAttempt: Int = 0,
+    val statusMessage: String = "尚未配置代理节点",
+    val errorMessage: String? = null
+)
+
 data class TrafficSnapshot(
     val status: ConnectionStatus = ConnectionStatus.DISCONNECTED,
     val activeServerName: String = "",

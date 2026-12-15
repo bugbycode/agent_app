@@ -66,6 +66,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.model.ProxyServerProfile
+import com.example.proxy.ProxyTunnelManager
 import com.example.ui.ProxyViewModel
 import com.example.ui.VpnUiEvent
 import com.example.ui.screens.DashboardScreen
@@ -128,6 +129,11 @@ class MainActivity : ComponentActivity() {
                 NetRelayApp()
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        ProxyTunnelManager.ensureAliveOnForeground()
     }
 }
 
@@ -283,6 +289,7 @@ fun NetRelayApp(viewModel: ProxyViewModel = viewModel()) {
                                 state = state,
                                 isWideLayout = isTabletOrWide,
                                 onToggleConnection = viewModel::toggleConnection,
+                                onReconnectTunnel = { viewModel.reconnectTunnel(state.activeServer?.id) },
                                 onAutoConnectChanged = viewModel::setAutoConnectOnLaunch,
                                 onTestActiveServer = viewModel::testServerHandshake,
                                 onAddOrEditServer = {
@@ -309,7 +316,8 @@ fun NetRelayApp(viewModel: ProxyViewModel = viewModel()) {
                                     showServerEditor = true
                                 },
                                 onDeleteServer = viewModel::deleteServer,
-                                onTestServer = viewModel::testServerHandshake
+                                onTestServer = viewModel::testServerHandshake,
+                                onReconnectServer = { serverId -> viewModel.reconnectTunnel(serverId) }
                             )
                         }
 

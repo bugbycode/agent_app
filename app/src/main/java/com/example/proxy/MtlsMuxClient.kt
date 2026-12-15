@@ -12,6 +12,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -22,6 +23,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
@@ -178,7 +180,12 @@ object MtlsSslFactory {
     }
 }
 
-class MtlsMuxTunnelClient(override val profile: ProxyServerProfile) : ProxyTunnelClient {
+class MtlsMuxTunnelClient(
+    override val profile: ProxyServerProfile,
+    private val socketProtectorProvider: (() -> ((Socket) -> Boolean)?)? = null,
+    private val publishTunnelTelemetry: Boolean = false,
+    private val onTunnelClosed: ((String) -> Unit)? = null
+) : ProxyTunnelClient {
 
     private val scopeExceptionHandler = CoroutineExceptionHandler { _, throwable ->
         if (throwable !is CancellationException && !shutdownFlag.get()) {
@@ -188,21 +195,117 @@ class MtlsMuxTunnelClient(override val profile: ProxyServerProfile) : ProxyTunne
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + scopeExceptionHandler)
     private val connectMutex = Mutex()
     private val shutdownFlag = AtomicBoolean(false)
+    private val maintainStarted = AtomicBoolean(false)
+    private val lastDropWasQuick = AtomicBoolean(false)
+    private val reconnectSignal = Channel<Unit>(capacity = Channel.CONFLATED)
+
+    @Volatile
+    private var maintainJob: Job? = null
 
     @Volatile
     private var transport: ActiveTransport? = null
+
+    fun isConnected(): Boolean = transport?.isAlive() == true
+
+    fun startPersistentMaintain() {
+        if (shutdownFlag.get()) return
+        if (!maintainStarted.compareAndSet(false, true)) {
+            reconnectSignal.trySend(Unit)
+            return
+        }
+        maintainJob = scope.launch {
+            var consecutiveFailures = 0
+            while (isActive && !shutdownFlag.get()) {
+                val current = transport
+                if (current != null && current.isAlive()) {
+                    reconnectSignal.receiveCatching().getOrNull() ?: break
+                    if (!isActive || shutdownFlag.get()) break
+                    if (lastDropWasQuick.compareAndSet(true, false)) {
+                        consecutiveFailures++
+                    } else {
+                        consecutiveFailures = 0
+                        delay(RECONNECT_AFTER_DROP_GRACE_MS)
+                    }
+                    continue
+                }
+
+                if (consecutiveFailures > 0) {
+                    val backoffMs = computeReconnectBackoffMs(consecutiveFailures)
+                    ProxyTelemetryBus.log(
+                        LogLevel.INFO,
+                        "mTLS",
+                        "[${profile.name}] 将在 ${backoffMs / 1000}s 后自动重连 ${profile.endpoint} (第 ${consecutiveFailures + 1} 次)..."
+                    )
+                    if (publishTunnelTelemetry) {
+                        ProxyTelemetryBus.setTunnelReconnecting(
+                            profile = profile,
+                            attempt = consecutiveFailures,
+                            statusMessage = "等待重连 (${backoffMs / 1000}s 后第 ${consecutiveFailures + 1} 次尝试)..."
+                        )
+                    }
+                    withTimeoutOrNull(backoffMs) {
+                        reconnectSignal.receiveCatching()
+                    }
+                    if (!isActive || shutdownFlag.get()) break
+                    while (reconnectSignal.tryReceive().isSuccess) {
+                        // Drain coalesced wake-ups before attempting connect
+                    }
+                }
+
+                if (transport?.isAlive() == true) {
+                    consecutiveFailures = 0
+                    continue
+                }
+
+                while (reconnectSignal.tryReceive().isSuccess) {
+                    // Drain stale triggers before connecting
+                }
+
+                if (publishTunnelTelemetry) {
+                    ProxyTelemetryBus.setTunnelConnecting(profile, attempt = consecutiveFailures)
+                }
+
+                try {
+                    ensureConnected(socketProtectorProvider?.invoke())
+                    consecutiveFailures = 0
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    consecutiveFailures++
+                    val errMsg = t.message ?: t.javaClass.simpleName
+                    if (publishTunnelTelemetry) {
+                        ProxyTelemetryBus.setTunnelError(
+                            profile = profile,
+                            attempt = consecutiveFailures,
+                            statusMessage = "连接失败，即将自动重连 (第 $consecutiveFailures 次)",
+                            errorMessage = errMsg
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun wakeUpReconnect() {
+        if (shutdownFlag.get()) return
+        if (transport?.isAlive() != true) {
+            reconnectSignal.trySend(Unit)
+        }
+    }
+
+    fun forceReconnect(reason: String = "重新建立 mTLS 隧道") {
+        if (shutdownFlag.get()) return
+        transport?.closeAll(reason)
+        transport = null
+        reconnectSignal.trySend(Unit)
+    }
 
     override suspend fun connectIfNeeded(socketProtector: ((Socket) -> Boolean)?) = withContext(Dispatchers.IO) {
         if (shutdownFlag.get()) {
             throw IOException("mTLS tunnel client is shut down")
         }
-        val active = ensureConnected(socketProtector)
-        active.enqueueFrame(Frame(type = FrameType.HEARTBEAT))
-        ProxyTelemetryBus.log(
-            LogLevel.PROTOCOL,
-            "mTLS",
-            "mTLS 复用隧道已就绪，已向 ${profile.endpoint} 发送初始心跳"
-        )
+        ensureConnected(socketProtector ?: socketProtectorProvider?.invoke())
+        Unit
     }
 
     override suspend fun openStream(
@@ -214,22 +317,29 @@ class MtlsMuxTunnelClient(override val profile: ProxyServerProfile) : ProxyTunne
             throw IOException("mTLS tunnel client is shut down")
         }
 
-        val active = ensureConnected(socketProtector)
+        val active = ensureConnected(socketProtector ?: socketProtectorProvider?.invoke())
         val token = BugByCodeCodec.generateTokenHex()
+        val targetDesc = "$targetHost:$targetPort"
         val connectDeferred = CompletableDeferred<Boolean>()
-        val stream = MuxProxyStream(token = token, onWrite = { data ->
-            active.enqueueFrame(
-                Frame(
-                    type = FrameType.TRANSFER_DATA,
-                    token = token,
-                    data = data
+        val stream = MuxProxyStream(
+            token = token,
+            targetDesc = targetDesc,
+            connectDeferred = connectDeferred,
+            onWrite = { data ->
+                active.enqueueFrame(
+                    Frame(
+                        type = FrameType.TRANSFER_DATA,
+                        token = token,
+                        data = data
+                    )
                 )
-            )
-        }, onClose = {
-            active.removeStream(token, sendClose = true)
-        })
+            },
+            onClose = {
+                active.removeStream(token, sendClose = true)
+            }
+        )
 
-        active.registerStream(token, "$targetHost:$targetPort", stream, connectDeferred)
+        active.registerStream(token, targetDesc, stream, connectDeferred)
 
         val sent = active.enqueueFrame(
             Frame(
@@ -247,27 +357,8 @@ class MtlsMuxTunnelClient(override val profile: ProxyServerProfile) : ProxyTunne
         ProxyTelemetryBus.log(
             LogLevel.PROTOCOL,
             "mTLS-TX",
-            "发送 CONNECTION -> $targetHost:$targetPort (${token.take(8)})"
+            "发送 CONNECTION -> $targetDesc (${token.take(8)})"
         )
-
-        val ok = try {
-            withTimeout(STREAM_OPEN_TIMEOUT_MS) {
-                connectDeferred.await()
-            }
-        } catch (t: Throwable) {
-            active.removeStream(token, sendClose = true)
-            ProxyTelemetryBus.log(
-                LogLevel.WARN,
-                "mTLS",
-                "目标流建连超时或异常 -> $targetHost:$targetPort (${token.take(8)}): ${t.message ?: t.javaClass.simpleName}"
-            )
-            throw IOException("目标连接 $targetHost:$targetPort 建连超时或失败: ${t.message}", t)
-        }
-
-        if (!ok) {
-            active.removeStream(token, sendClose = false)
-            throw IOException("服务端返回 CONNECTION_ERROR ($targetHost:$targetPort)")
-        }
 
         stream
     }
@@ -324,7 +415,9 @@ class MtlsMuxTunnelClient(override val profile: ProxyServerProfile) : ProxyTunne
 
     override fun shutdown() {
         if (!shutdownFlag.compareAndSet(false, true)) return
-        transport?.closeAll("VPN 隧道停止")
+        maintainJob?.cancel()
+        reconnectSignal.close()
+        transport?.closeAll("切换节点或停止隧道")
         transport = null
         scope.cancel()
     }
@@ -371,35 +464,72 @@ class MtlsMuxTunnelClient(override val profile: ProxyServerProfile) : ProxyTunne
             sslSocket.startHandshake()
             sslSocket.soTimeout = 0
 
+            val tlsVersion = sslSocket.session.protocol.orEmpty()
             ProxyTelemetryBus.log(
                 LogLevel.INFO,
                 "mTLS",
-                "mTLS 双向 SSL 握手成功 -> ${profile.endpoint} (${sslSocket.session.protocol})"
+                "[${profile.name}] mTLS 双向 SSL 握手成功 -> ${profile.endpoint} ($tlsVersion)"
             )
 
-            return ActiveTransport(sslSocket, scope).also { it.startLoops() }
+            val created = ActiveTransport(sslSocket, scope).also {
+                it.startLoops()
+                it.enqueueFrame(Frame(type = FrameType.HEARTBEAT))
+            }
+            ProxyTelemetryBus.log(
+                LogLevel.PROTOCOL,
+                "mTLS",
+                "[${profile.name}] mTLS 复用隧道已就绪，已向 ${profile.endpoint} 发送初始心跳 (20s 心跳 / 60s 读超时重连)"
+            )
+            if (publishTunnelTelemetry) {
+                ProxyTelemetryBus.setTunnelConnected(
+                    profile = profile,
+                    tlsProtocol = tlsVersion,
+                    statusMessage = "服务端隧道已连接 · 20s 心跳保活中"
+                )
+            }
+            return created
         } catch (t: Throwable) {
             ProxyTelemetryBus.log(
                 LogLevel.ERROR,
                 "mTLS",
-                "mTLS 握手/建连失败 -> ${profile.endpoint}: ${t.message ?: t.javaClass.simpleName}"
+                "[${profile.name}] mTLS 握手/建连失败 -> ${profile.endpoint}: ${t.message ?: t.javaClass.simpleName}"
             )
             runCatching { rawSocket.close() }
             throw t
         }
     }
 
+    private fun onTransportClosed(closed: ActiveTransport, reason: String) {
+        if (transport === closed) {
+            transport = null
+        }
+        if (shutdownFlag.get()) return
+        val livedMs = System.currentTimeMillis() - closed.createdAtMs
+        lastDropWasQuick.set(livedMs < QUICK_DROP_THRESHOLD_MS)
+        if (publishTunnelTelemetry) {
+            ProxyTelemetryBus.setTunnelReconnecting(
+                profile = profile,
+                attempt = 0,
+                statusMessage = "隧道连接断开 ($reason)，正在自动重连...",
+                errorMessage = reason
+            )
+        }
+        reconnectSignal.trySend(Unit)
+    }
+
     private inner class ActiveTransport(
         private val sslSocket: SSLSocket,
         private val parentScope: CoroutineScope
     ) {
+        val createdAtMs: Long = System.currentTimeMillis()
         private val alive = AtomicBoolean(true)
         private val writeQueue = Channel<Frame>(capacity = 1024)
         private val pendingConnects = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
         private val activeStreams = ConcurrentHashMap<String, MuxProxyStream>()
         private val streamTargets = ConcurrentHashMap<String, String>()
-        private val lastWriteMs = AtomicLong(System.currentTimeMillis())
-        private val lastReadMs = AtomicLong(System.currentTimeMillis())
+        private val lastWriteMs = AtomicLong(createdAtMs)
+        private val lastReadMs = AtomicLong(createdAtMs)
+        private val lastHeartbeatEnqueueMs = AtomicLong(createdAtMs)
 
         private var writerJob: Job? = null
         private var readerJob: Job? = null
@@ -448,7 +578,11 @@ class MtlsMuxTunnelClient(override val profile: ProxyServerProfile) : ProxyTunne
                         val bytes = BugByCodeCodec.encodeFrame(frame)
                         out.write(bytes)
                         out.flush()
-                        lastWriteMs.set(System.currentTimeMillis())
+                        val sentAt = System.currentTimeMillis()
+                        lastWriteMs.set(sentAt)
+                        if (publishTunnelTelemetry && frame.type == FrameType.HEARTBEAT) {
+                            ProxyTelemetryBus.updateTunnelHeartbeatSent(profile.id, sentAt)
+                        }
                     }
                 } catch (t: Throwable) {
                     if (alive.get()) {
@@ -464,17 +598,29 @@ class MtlsMuxTunnelClient(override val profile: ProxyServerProfile) : ProxyTunne
                 try {
                     while (isActive && alive.get()) {
                         val frame = BugByCodeCodec.readFrame(input)
-                        lastReadMs.set(System.currentTimeMillis())
+                        val readAt = System.currentTimeMillis()
+                        lastReadMs.set(readAt)
                         when (frame.type) {
-                            FrameType.HEARTBEAT -> Unit
+                            FrameType.HEARTBEAT -> {
+                                if (publishTunnelTelemetry) {
+                                    ProxyTelemetryBus.updateTunnelHeartbeatReceived(profile.id, readAt)
+                                }
+                            }
                             FrameType.CONNECTION_SUCCESS -> {
                                 val target = streamTargets[frame.token] ?: "未知目标"
-                                ProxyTelemetryBus.log(
-                                    LogLevel.PROTOCOL,
-                                    "mTLS-RX",
-                                    "收到 CONNECTION_SUCCESS -> $target (${frame.token.take(8)})"
-                                )
-                                pendingConnects.remove(frame.token)?.complete(true)
+                                val deferred = pendingConnects.remove(frame.token)
+                                val stream = activeStreams[frame.token]
+                                if (deferred != null && stream != null) {
+                                    ProxyTelemetryBus.log(
+                                        LogLevel.PROTOCOL,
+                                        "mTLS-RX",
+                                        "收到 CONNECTION_SUCCESS -> $target (${frame.token.take(8)})"
+                                    )
+                                    stream.markConnectedInternal()
+                                    deferred.complete(true)
+                                } else {
+                                    enqueueFrame(Frame(type = FrameType.CLOSE_CONNECTION, token = frame.token))
+                                }
                             }
                             FrameType.CONNECTION_ERROR -> {
                                 val target = streamTargets.remove(frame.token) ?: "未知目标"
@@ -515,19 +661,25 @@ class MtlsMuxTunnelClient(override val profile: ProxyServerProfile) : ProxyTunne
                 }
             }
 
-            // IdleState heartbeat (20s write idle) & 60s read idle watchdog while streams are waiting/active
+            // Channel-level keepalive aligned with IdleConfig (WRITER_IDLE=20s heartbeat, READER_IDLE=60s close).
             heartbeatJob = parentScope.launch {
                 try {
                     while (isActive && alive.get()) {
-                        delay(5_000)
+                        delay(1_000)
                         val now = System.currentTimeMillis()
-                        if (now - lastWriteMs.get() >= WRITE_IDLE_HEARTBEAT_MS) {
-                            enqueueFrame(Frame(type = FrameType.HEARTBEAT))
+                        if (now - lastWriteMs.get() >= WRITE_IDLE_HEARTBEAT_MS &&
+                            now - lastHeartbeatEnqueueMs.get() >= WRITE_IDLE_HEARTBEAT_MS
+                        ) {
+                            lastHeartbeatEnqueueMs.set(now)
+                            if (!enqueueFrame(Frame(type = FrameType.HEARTBEAT))) {
+                                ProxyTelemetryBus.log(LogLevel.WARN, "mTLS", "[${profile.name}] 心跳写入队列阻塞，关闭并重连通道")
+                                closeAll("心跳发送阻塞")
+                                break
+                            }
                         }
-                        val hasPendingOrActive = pendingConnects.isNotEmpty() || activeStreams.isNotEmpty()
-                        if (hasPendingOrActive && now - lastReadMs.get() >= READ_IDLE_TIMEOUT_MS) {
-                            ProxyTelemetryBus.log(LogLevel.WARN, "mTLS", "活跃会话超过 60s 未收到服务端响应，重连隧道")
-                            closeAll("60s 读超时")
+                        if (now - lastReadMs.get() >= CHANNEL_READ_IDLE_TIMEOUT_MS) {
+                            ProxyTelemetryBus.log(LogLevel.WARN, "mTLS", "[${profile.name}] 通道超过 60s 未收到任何服务端数据，关闭并重连通道")
+                            closeAll("通道读超时 (60s)")
                             break
                         }
                     }
@@ -540,13 +692,14 @@ class MtlsMuxTunnelClient(override val profile: ProxyServerProfile) : ProxyTunne
 
         fun closeAll(reason: String) {
             if (!alive.compareAndSet(true, false)) return
-            ProxyTelemetryBus.log(LogLevel.INFO, "mTLS", "关闭复用通道: $reason")
+            ProxyTelemetryBus.log(LogLevel.INFO, "mTLS", "[${profile.name}] 关闭复用通道: $reason")
+            runCatching { onTunnelClosed?.invoke(reason) }
             for ((_, deferred) in pendingConnects) {
                 deferred.complete(false)
             }
             pendingConnects.clear()
             for ((_, stream) in activeStreams) {
-                stream.markClosedInternal()
+                stream.markBrokenByTunnelInternal(reason)
             }
             activeStreams.clear()
             streamTargets.clear()
@@ -555,34 +708,83 @@ class MtlsMuxTunnelClient(override val profile: ProxyServerProfile) : ProxyTunne
             writerJob?.cancel()
             readerJob?.cancel()
             runCatching { sslSocket.close() }
+            onTransportClosed(this@ActiveTransport, reason)
         }
     }
 
     private class MuxProxyStream(
         private val token: String,
+        private val targetDesc: String,
+        private val connectDeferred: CompletableDeferred<Boolean>,
         private val onWrite: (ByteArray) -> Boolean,
         private val onClose: () -> Unit
     ) : ProxyStream {
 
         private val inboundChunks = Channel<ByteArray>(capacity = 256)
         private val closed = AtomicBoolean(false)
+        private val connectedConfirmed = AtomicBoolean(false)
         private var currentChunk: ByteArray? = null
         private var currentOffset: Int = 0
         @Volatile
         private var readTimeoutMs: Int = 0
+        @Volatile
+        private var brokenReason: String? = null
 
         fun deliverUpstreamData(data: ByteArray) {
             if (closed.get() || data.isEmpty()) return
             inboundChunks.trySend(data)
         }
 
+        fun markConnectedInternal() {
+            connectedConfirmed.set(true)
+        }
+
         fun markClosedInternal() {
             if (closed.compareAndSet(false, true)) {
+                connectDeferred.cancel()
                 inboundChunks.close()
             }
         }
 
+        fun markBrokenByTunnelInternal(reason: String) {
+            brokenReason = reason
+            markClosedInternal()
+        }
+
+        private fun awaitConnected(timeoutMs: Int) {
+            brokenReason?.let { throw IOException("服务端隧道已关闭重连: $it") }
+            if (connectedConfirmed.get()) return
+            if (closed.get() && !connectDeferred.isCompleted) {
+                throw IOException("Mux stream $token is closed")
+            }
+
+            val ok = try {
+                runBlocking {
+                    if (timeoutMs > 0) {
+                        withTimeout(timeoutMs.toLong()) {
+                            connectDeferred.await()
+                        }
+                    } else {
+                        connectDeferred.await()
+                    }
+                }
+            } catch (_: TimeoutCancellationException) {
+                throw SocketTimeoutException("等待服务端建连响应超时 ($targetDesc)")
+            } catch (ce: CancellationException) {
+                brokenReason?.let { throw IOException("服务端隧道已关闭重连: $it", ce) }
+                if (connectedConfirmed.get()) return
+                throw IOException("Mux stream $token is closed", ce)
+            }
+
+            if (!ok) {
+                brokenReason?.let { throw IOException("服务端隧道已关闭重连: $it") }
+                throw IOException("服务端返回 CONNECTION_ERROR ($targetDesc)")
+            }
+            connectedConfirmed.set(true)
+        }
+
         override fun read(buffer: ByteArray): Int {
+            awaitConnected(readTimeoutMs)
             while (true) {
                 val active = currentChunk
                 if (active != null && currentOffset < active.size) {
@@ -609,7 +811,11 @@ class MtlsMuxTunnelClient(override val profile: ProxyServerProfile) : ProxyTunne
                     } else {
                         inboundChunks.receiveCatching().getOrNull()
                     }
-                } ?: return -1
+                }
+                if (next == null) {
+                    brokenReason?.let { throw IOException("服务端隧道已关闭重连: $it") }
+                    return -1
+                }
 
                 currentChunk = next
                 currentOffset = 0
@@ -617,8 +823,12 @@ class MtlsMuxTunnelClient(override val profile: ProxyServerProfile) : ProxyTunne
         }
 
         override fun write(data: ByteArray) {
+            brokenReason?.let { throw IOException("服务端隧道已关闭重连: $it") }
             if (closed.get()) throw IOException("Mux stream $token is closed")
             if (data.isEmpty()) return
+            awaitConnected(readTimeoutMs)
+            brokenReason?.let { throw IOException("服务端隧道已关闭重连: $it") }
+            if (closed.get()) throw IOException("Mux stream $token is closed")
             if (!onWrite(data)) {
                 throw IOException("Failed to enqueue TRANSFER_DATA for stream $token")
             }
@@ -630,6 +840,7 @@ class MtlsMuxTunnelClient(override val profile: ProxyServerProfile) : ProxyTunne
 
         override fun close() {
             if (closed.compareAndSet(false, true)) {
+                connectDeferred.cancel()
                 inboundChunks.close()
                 onClose()
             }
@@ -637,9 +848,16 @@ class MtlsMuxTunnelClient(override val profile: ProxyServerProfile) : ProxyTunne
     }
 
     companion object {
-        private const val HANDSHAKE_TIMEOUT_MS = 10_000
-        private const val STREAM_OPEN_TIMEOUT_MS = 10_000L
-        private const val WRITE_IDLE_HEARTBEAT_MS = 20_000L
-        private const val READ_IDLE_TIMEOUT_MS = 60_000L
+        private const val HANDSHAKE_TIMEOUT_MS = 12_000
+        const val WRITE_IDLE_HEARTBEAT_MS = 20_000L
+        const val CHANNEL_READ_IDLE_TIMEOUT_MS = 60_000L
+        private const val RECONNECT_AFTER_DROP_GRACE_MS = 400L
+        private const val QUICK_DROP_THRESHOLD_MS = 5_000L
+
+        fun computeReconnectBackoffMs(consecutiveFailures: Int): Long {
+            if (consecutiveFailures <= 0) return RECONNECT_AFTER_DROP_GRACE_MS
+            val shift = (consecutiveFailures - 1).coerceAtMost(4)
+            return (2_000L shl shift).coerceAtMost(30_000L)
+        }
     }
 }

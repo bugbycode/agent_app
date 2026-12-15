@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lan
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.VerifiedUser
@@ -73,8 +74,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import com.example.model.ProxyProtocol
 import com.example.model.ProxyServerProfile
+import com.example.model.TunnelConnectionStatus
+import com.example.model.TunnelSnapshot
 import com.example.ui.ProxyUiState
 import com.example.ui.components.ProtocolBadge
+import com.example.ui.theme.AmberConnecting
+import com.example.ui.theme.CoralError
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.EmeraldConnected
 import kotlinx.coroutines.launch
@@ -89,6 +94,7 @@ fun ServersScreen(
     onEditServer: (ProxyServerProfile) -> Unit,
     onDeleteServer: (String) -> Unit,
     onTestServer: (ProxyServerProfile) -> Unit,
+    onReconnectServer: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     Scaffold(
@@ -174,9 +180,11 @@ fun ServersScreen(
                     ServerProfileCard(
                         profile = profile,
                         isActive = isActive,
+                        tunnelSnapshot = state.tunnels[profile.id],
                         isTesting = isTesting,
                         onSelect = { onSelectServer(profile.id) },
                         onTest = { onTestServer(profile) },
+                        onReconnect = { onReconnectServer(profile.id) },
                         onEdit = { onEditServer(profile) },
                         onDelete = { onDeleteServer(profile.id) }
                     )
@@ -191,9 +199,11 @@ fun ServersScreen(
 private fun ServerProfileCard(
     profile: ProxyServerProfile,
     isActive: Boolean,
+    tunnelSnapshot: TunnelSnapshot?,
     isTesting: Boolean,
     onSelect: () -> Unit,
     onTest: () -> Unit,
+    onReconnect: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -205,6 +215,7 @@ private fun ServerProfileCard(
     val hasCertBadge = profile.protocol == ProxyProtocol.MTLS_MUX && profile.hasClientCertificate
     val hasAuthBadge = !hasCertBadge && profile.hasCredentials
     val hasLatencyBadge = profile.latencyMs != null
+    val hasTunnelBadge = tunnelSnapshot != null
 
     Surface(
         shape = RoundedCornerShape(20.dp),
@@ -253,13 +264,39 @@ private fun ServerProfileCard(
                 ProtocolBadge(protocol = profile.protocol)
             }
 
-            if (hasCertBadge || hasAuthBadge || hasLatencyBadge) {
+            if (hasCertBadge || hasAuthBadge || hasLatencyBadge || hasTunnelBadge) {
                 Spacer(modifier = Modifier.height(10.dp))
                 FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    if (tunnelSnapshot != null) {
+                        val (chipColor, chipText) = when (tunnelSnapshot.status) {
+                            TunnelConnectionStatus.CONNECTED -> EmeraldConnected to (
+                                if (profile.protocol == ProxyProtocol.MTLS_MUX) {
+                                    "隧道已连接 · 20s心跳"
+                                } else {
+                                    "节点已连通"
+                                }
+                            )
+                            TunnelConnectionStatus.CONNECTING -> AmberConnecting to "连接服务端中…"
+                            TunnelConnectionStatus.RECONNECTING -> AmberConnecting to "自动重连中…"
+                            TunnelConnectionStatus.ERROR -> CoralError to "连接异常 · 重试中"
+                            TunnelConnectionStatus.DISCONNECTED -> ElectricCyan to "待配置就绪"
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = chipColor.copy(alpha = 0.16f)
+                        ) {
+                            Text(
+                                text = chipText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = chipColor,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
                     if (hasCertBadge) {
                         Surface(
                             shape = RoundedCornerShape(8.dp),
@@ -333,40 +370,53 @@ private fun ServerProfileCard(
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
+                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 TextButton(
-                    onClick = onTest,
-                    enabled = !isTesting,
+                    onClick = onReconnect,
                     modifier = Modifier
                         .minimumInteractiveComponentSize()
-                        .testTag("test_server_${profile.id}")
+                        .testTag("reconnect_server_${profile.id}")
                 ) {
-                    Icon(Icons.Rounded.Speed, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text(if (isTesting) "测试中" else "测速")
+                    Text("重连")
                 }
-                Spacer(modifier = Modifier.width(4.dp))
-                IconButton(
-                    onClick = onEdit,
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .testTag("edit_server_${profile.id}")
-                ) {
-                    Icon(Icons.Rounded.Edit, contentDescription = "编辑节点")
-                }
-                IconButton(
-                    onClick = onDelete,
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .testTag("delete_server_${profile.id}")
-                ) {
-                    Icon(
-                        Icons.Rounded.DeleteOutline,
-                        contentDescription = "删除节点",
-                        tint = MaterialTheme.colorScheme.error
-                    )
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(
+                        onClick = onTest,
+                        enabled = !isTesting,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("test_server_${profile.id}")
+                    ) {
+                        Icon(Icons.Rounded.Speed, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(if (isTesting) "测试中" else "测速")
+                    }
+                    Spacer(modifier = Modifier.width(4.dp))
+                    IconButton(
+                        onClick = onEdit,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("edit_server_${profile.id}")
+                    ) {
+                        Icon(Icons.Rounded.Edit, contentDescription = "编辑节点")
+                    }
+                    IconButton(
+                        onClick = onDelete,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("delete_server_${profile.id}")
+                    ) {
+                        Icon(
+                            Icons.Rounded.DeleteOutline,
+                            contentDescription = "删除节点",
+                            tint = MaterialTheme.colorScheme.error
+                        )
+                    }
                 }
             }
         }

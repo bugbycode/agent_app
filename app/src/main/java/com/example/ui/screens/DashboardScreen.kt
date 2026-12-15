@@ -33,18 +33,20 @@ import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Lan
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -67,7 +69,10 @@ import com.example.R
 import com.example.model.ConnectionStatus
 import com.example.model.LogLevel
 import com.example.model.ProxyLogEntry
+import com.example.model.ProxyProtocol
 import com.example.model.ProxyServerProfile
+import com.example.model.TunnelConnectionStatus
+import com.example.model.TunnelSnapshot
 import com.example.ui.ProxyUiState
 import com.example.ui.components.ConnectionOrbButton
 import com.example.ui.components.ProtocolBadge
@@ -90,6 +95,7 @@ fun DashboardScreen(
     state: ProxyUiState,
     isWideLayout: Boolean,
     onToggleConnection: () -> Unit,
+    onReconnectTunnel: () -> Unit,
     onAutoConnectChanged: (Boolean) -> Unit,
     onTestActiveServer: (ProxyServerProfile) -> Unit,
     onAddOrEditServer: () -> Unit,
@@ -115,6 +121,7 @@ fun DashboardScreen(
                 HeroTunnelCard(
                     state = state,
                     onToggleConnection = onToggleConnection,
+                    onReconnectTunnel = onReconnectTunnel,
                     onAddOrEditServer = onAddOrEditServer
                 )
                 TelemetryGrid(state = state)
@@ -152,6 +159,7 @@ fun DashboardScreen(
             HeroTunnelCard(
                 state = state,
                 onToggleConnection = onToggleConnection,
+                onReconnectTunnel = onReconnectTunnel,
                 onAddOrEditServer = onAddOrEditServer
             )
             TelemetryGrid(state = state)
@@ -177,9 +185,11 @@ fun DashboardScreen(
 private fun HeroTunnelCard(
     state: ProxyUiState,
     onToggleConnection: () -> Unit,
+    onReconnectTunnel: () -> Unit,
     onAddOrEditServer: () -> Unit
 ) {
     val traffic = state.traffic
+    val tunnel = state.activeTunnel
     val active = state.activeServer
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
@@ -198,10 +208,10 @@ private fun HeroTunnelCard(
     }
 
     val statusTitle = when (traffic.status) {
-        ConnectionStatus.CONNECTED -> "全局代理已运行"
-        ConnectionStatus.CONNECTING -> "正在创建 TUN 隧道…"
-        ConnectionStatus.ERROR -> "隧道连接异常"
-        ConnectionStatus.DISCONNECTED -> if (active != null) "代理待命中" else "尚未配置服务端"
+        ConnectionStatus.CONNECTED -> "流量接管中"
+        ConnectionStatus.CONNECTING -> "正在接管流量…"
+        ConnectionStatus.ERROR -> "流量接管异常"
+        ConnectionStatus.DISCONNECTED -> if (active != null) "未接管流量" else "尚未配置服务端"
     }
 
     Surface(
@@ -305,15 +315,20 @@ private fun HeroTunnelCard(
                     )
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = "${active.endpoint}  ·  TUN 10.0.0.2/32",
+                        text = "${active.endpoint}  ·  开关仅控制本机流量接管",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    ServerTunnelStatusStrip(
+                        tunnel = tunnel,
+                        onReconnectTunnel = onReconnectTunnel
+                    )
                 } else {
                     Text(
-                        text = "请添加代理节点开始使用",
+                        text = "添加代理节点并配置证书后将自动与服务端建立持久化连接",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -345,6 +360,92 @@ private fun HeroTunnelCard(
                         )
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ServerTunnelStatusStrip(
+    tunnel: TunnelSnapshot,
+    onReconnectTunnel: () -> Unit
+) {
+    val tunnelColor = when (tunnel.status) {
+        TunnelConnectionStatus.CONNECTED -> EmeraldConnected
+        TunnelConnectionStatus.CONNECTING,
+        TunnelConnectionStatus.RECONNECTING -> AmberConnecting
+        TunnelConnectionStatus.ERROR -> CoralError
+        TunnelConnectionStatus.DISCONNECTED -> ElectricCyan
+    }
+    val timeFormatter = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
+    val subtitleText = buildString {
+        if (tunnel.protocol == ProxyProtocol.MTLS_MUX && tunnel.status == TunnelConnectionStatus.CONNECTED) {
+            if (tunnel.tlsProtocol.isNotBlank()) {
+                append(tunnel.tlsProtocol)
+                append(" · ")
+            }
+            val hbMs = tunnel.lastHeartbeatReceivedMillis ?: tunnel.lastHeartbeatSentMillis
+            if (hbMs != null) {
+                append("最近心跳 ${timeFormatter.format(Date(hbMs))}")
+            } else {
+                append("20s 心跳 / 60s 读超时重连")
+            }
+        } else if (!tunnel.errorMessage.isNullOrBlank()) {
+            append(tunnel.errorMessage)
+        } else {
+            append("添加节点后自动保活，与代理开关互不影响")
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.72f),
+        border = BorderStroke(1.dp, tunnelColor.copy(alpha = 0.38f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("server_tunnel_status_card")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(tunnelColor)
+            )
+            Spacer(modifier = Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = tunnel.statusMessage,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = tunnelColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = subtitleText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            IconButton(
+                onClick = onReconnectTunnel,
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("reconnect_tunnel_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Refresh,
+                    contentDescription = "重新连接服务端隧道",
+                    tint = tunnelColor,
+                    modifier = Modifier.size(18.dp)
+                )
             }
         }
     }
@@ -494,7 +595,7 @@ private fun ActiveServerAndAutoCard(
                 ) {
                     Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("立即新增 SOCKS5 / HTTP 服务端")
+                    Text("立即添加代理服务端节点")
                 }
             }
 
