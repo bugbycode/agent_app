@@ -551,7 +551,7 @@ class MtlsMuxTunnelClient(
     ) {
         val createdAtMs: Long = System.currentTimeMillis()
         private val alive = AtomicBoolean(true)
-        private val writeQueue = Channel<Frame>(capacity = 1024)
+        private val writeQueue = Channel<Frame>(capacity = 4096)
         private val pendingConnects = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
         private val activeStreams = ConcurrentHashMap<String, MuxProxyStream>()
         private val streamTargets = ConcurrentHashMap<String, String>()
@@ -767,7 +767,7 @@ class MtlsMuxTunnelClient(
         private val onClose: () -> Unit
     ) : ProxyStream {
 
-        private val inboundChunks = Channel<ByteArray>(capacity = 256)
+        private val inboundChunks = Channel<ByteArray>(capacity = 512)
         private val closed = AtomicBoolean(false)
         private val connectedConfirmed = AtomicBoolean(false)
         private var currentChunk: ByteArray? = null
@@ -873,6 +873,48 @@ class MtlsMuxTunnelClient(
                     } else {
                         inboundChunks.receiveCatching().getOrNull()
                     }
+                }
+                if (next == null) {
+                    brokenReason?.let { throw IOException("服务端隧道已关闭重连: $it") }
+                    return -1
+                }
+
+                currentChunk = next
+                currentOffset = 0
+            }
+        }
+
+        override suspend fun readSuspending(buffer: ByteArray): Int {
+            if (!connectedConfirmed.get()) {
+                awaitConnected(readTimeoutMs)
+            }
+            while (true) {
+                val active = currentChunk
+                if (active != null && currentOffset < active.size) {
+                    val toCopy = minOf(buffer.size, active.size - currentOffset)
+                    System.arraycopy(active, currentOffset, buffer, 0, toCopy)
+                    currentOffset += toCopy
+                    if (currentOffset >= active.size) {
+                        currentChunk = null
+                        currentOffset = 0
+                    }
+                    return toCopy
+                }
+
+                val timeout = readTimeoutMs
+                val next = if (timeout > 0) {
+                    try {
+                        withTimeout(timeout.toLong()) {
+                            inboundChunks.receiveCatching().getOrNull()
+                        }
+                    } catch (ce: CancellationException) {
+                        if (ce is TimeoutCancellationException) {
+                            throw SocketTimeoutException("Mux stream read timed out")
+                        }
+                        throw ce
+                    }
+                } else {
+                    inboundChunks.receiveCatching().getOrNull()
                 }
                 if (next == null) {
                     brokenReason?.let { throw IOException("服务端隧道已关闭重连: $it") }

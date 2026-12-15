@@ -26,6 +26,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
@@ -45,6 +46,7 @@ import java.net.NoRouteToHostException
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -85,7 +87,17 @@ class TunPacketEngine(
         }
     }
 
-    private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + engineExceptionHandler)
+    private val tunIoExecutor = Executors.newFixedThreadPool(2) { r ->
+        Thread(r, "NetRelay-TunIO").apply { isDaemon = true }
+    }
+    private val tunIoDispatcher = tunIoExecutor.asCoroutineDispatcher()
+
+    private val blockingSocketExecutor = Executors.newCachedThreadPool { r ->
+        Thread(r, "NetRelay-SocketIO").apply { isDaemon = true }
+    }
+    private val blockingSocketDispatcher = blockingSocketExecutor.asCoroutineDispatcher()
+
+    private val engineScope = CoroutineScope(SupervisorJob() + blockingSocketDispatcher + engineExceptionHandler)
     private val ownsProxyClient: Boolean = sharedProxyClient == null
     private val proxyClient: ProxyTunnelClient = sharedProxyClient ?: ProxyClientFactory.create(profile)
     private val running = AtomicBoolean(false)
@@ -107,7 +119,7 @@ class TunPacketEngine(
     private val firstQuicLogged = AtomicBoolean(false)
     private val protectWarnLogged = AtomicBoolean(false)
 
-    private val tunWriteChannel = Channel<ByteArray>(capacity = 512)
+    private val tunWriteChannel = Channel<ByteArray>(capacity = 2048)
     private val tcpSessions = ConcurrentHashMap<FlowKey, TcpFlowSession>()
     private val probeCache = ConcurrentHashMap<String, ProbeDecision>()
     private val probedProxyRootDomains = ConcurrentHashMap<String, Boolean>().apply {
@@ -296,7 +308,7 @@ class TunPacketEngine(
         val inputStream = FileInputStream(tunFd.fileDescriptor)
         val outputStream = FileOutputStream(tunFd.fileDescriptor)
 
-        engineScope.launch {
+        engineScope.launch(tunIoDispatcher) {
             try {
                 for (packet in tunWriteChannel) {
                     if (!running.get()) break
@@ -339,7 +351,7 @@ class TunPacketEngine(
             }
         }
 
-        engineScope.launch {
+        engineScope.launch(tunIoDispatcher) {
             val buffer = ByteArray(maxOf(currentSettings.mtu + 256, 32768))
             try {
                 while (isActive && running.get()) {
@@ -348,16 +360,24 @@ class TunPacketEngine(
                         if (length < 0) break
                         continue
                     }
-                    when (IpPacketCodec.parseIpVersion(buffer, length)) {
-                        4 -> {
-                            val parsed = IpPacketCodec.parseIpV4(buffer, length) ?: continue
-                            when (parsed) {
-                                is IpPacketCodec.ParsedPacket.Tcp -> handleTcpPacket(parsed)
-                                is IpPacketCodec.ParsedPacket.Udp -> handleUdpPacket(parsed)
-                                is IpPacketCodec.ParsedPacket.Other -> Unit
+                    try {
+                        when (IpPacketCodec.parseIpVersion(buffer, length)) {
+                            4 -> {
+                                val parsed = IpPacketCodec.parseIpV4(buffer, length) ?: continue
+                                when (parsed) {
+                                    is IpPacketCodec.ParsedPacket.Tcp -> handleTcpPacket(parsed)
+                                    is IpPacketCodec.ParsedPacket.Udp -> handleUdpPacket(parsed)
+                                    is IpPacketCodec.ParsedPacket.Other -> Unit
+                                }
                             }
+                            6 -> handleIpV6Packet(buffer, length)
                         }
-                        6 -> handleIpV6Packet(buffer, length)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (pktErr: Throwable) {
+                        if (running.get()) {
+                            ProxyTelemetryBus.log(LogLevel.WARN, "TUN-IN", "数据包解析异常已忽略: ${pktErr.message}")
+                        }
                     }
                 }
             } catch (t: Throwable) {
@@ -381,6 +401,10 @@ class TunPacketEngine(
         }
         tunWriteChannel.close()
         engineScope.cancel()
+        runCatching { tunIoDispatcher.close() }
+        runCatching { blockingSocketDispatcher.close() }
+        runCatching { tunIoExecutor.shutdownNow() }
+        runCatching { blockingSocketExecutor.shutdownNow() }
     }
 
     fun closeProxyNodeSessions(reason: String) {
@@ -432,7 +456,10 @@ class TunPacketEngine(
         }
 
         val existing = tcpSessions[key]
-        if (existing == null) {
+        if (existing == null || (tcp.hasSyn && !tcp.hasAck && existing.isClosed.get())) {
+            if (existing != null) {
+                tcpSessions.remove(key, existing)
+            }
             if (!tcp.hasSyn || tcp.hasAck) {
                 sendRst(ip.dstIp, ip.srcIp, tcp.dstPort, tcp.srcPort, tcp.ackNum, (tcp.seqNum + 1L) and 0xFFFFFFFFL)
                 return
@@ -1353,12 +1380,12 @@ class TunPacketEngine(
         }
     }
 
-    private fun readExactFromStream(stream: ProxyStream, count: Int): ByteArray {
+    private suspend fun readExactFromStream(stream: ProxyStream, count: Int): ByteArray {
         val result = ByteArray(count)
         var offset = 0
         while (offset < count) {
             val chunk = ByteArray(count - offset)
-            val read = stream.read(chunk)
+            val read = stream.readSuspending(chunk)
             if (read < 0) throw EOFException("Unexpected EOF reading DNS over proxy stream")
             System.arraycopy(chunk, 0, result, offset, read)
             offset += read
@@ -1441,7 +1468,7 @@ class TunPacketEngine(
         @Volatile
         private var currentOutcomeLabel: String = "待决策"
 
-        private val outboundToProxy = Channel<ByteArray>(capacity = 256)
+        private val outboundToProxy = Channel<ByteArray>(capacity = 512)
         private var upstreamStream: ProxyStream? = null
         private var sessionJob: Job? = null
 
@@ -1570,7 +1597,7 @@ class TunPacketEngine(
                                 val readBuf = ByteArray(maxSegmentPayload)
                                 try {
                                     while (isActive && !isClosed.get()) {
-                                        val read = activeStream.read(readBuf)
+                                        val read = activeStream.readSuspending(readBuf)
                                         if (read < 0) break
                                         if (read == 0) continue
 
@@ -1857,10 +1884,11 @@ class TunPacketEngine(
             val expectedSeq = clientNextSeq.get()
             if (tcp.payload.isNotEmpty()) {
                 if (tcp.seqNum == expectedSeq) {
-                    val newExpected = (expectedSeq + tcp.payload.size.toLong()) and 0xFFFFFFFFL
-                    clientNextSeq.set(newExpected)
-                    outboundToProxy.trySend(tcp.payload)
-                    sendAck()
+                    if (outboundToProxy.trySend(tcp.payload).isSuccess) {
+                        val newExpected = (expectedSeq + tcp.payload.size.toLong()) and 0xFFFFFFFFL
+                        clientNextSeq.set(newExpected)
+                        sendAck()
+                    }
                 } else {
                     sendAck()
                 }

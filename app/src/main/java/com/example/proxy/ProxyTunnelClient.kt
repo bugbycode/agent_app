@@ -16,6 +16,7 @@ import java.nio.charset.StandardCharsets
 
 interface ProxyStream : Closeable {
     fun read(buffer: ByteArray): Int
+    suspend fun readSuspending(buffer: ByteArray): Int = read(buffer)
     fun write(data: ByteArray)
     fun setReadTimeoutMs(timeoutMs: Int)
 }
