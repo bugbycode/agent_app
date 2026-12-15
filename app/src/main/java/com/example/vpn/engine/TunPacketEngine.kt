@@ -132,6 +132,8 @@ class TunPacketEngine(
         val cacheKey: String,
         val routeReason: String,
         val canAutoFailoverOnReset: Boolean,
+        val pendingLocalVerification: Boolean = false,
+        val pendingLocalDetail: String = "",
         val pendingRemoteVerification: Boolean = false,
         val pendingRemoteNote: String = ""
     )
@@ -140,6 +142,8 @@ class TunPacketEngine(
         val stream: ProxyStream,
         val outcome: RouteOutcome,
         val routeReason: String,
+        val pendingLocalVerification: Boolean = false,
+        val pendingLocalDetail: String = "",
         val pendingRemoteVerification: Boolean = false,
         val pendingRemoteNote: String = ""
     )
@@ -659,8 +663,9 @@ class TunPacketEngine(
                     "#${sessionId} 免探测连接 -> $displayTarget:$dstPort [源端口:$srcPort] | $reason"
                 )
                 val allowDirectResetFailover = allowAutoResetFailover && bestRule?.autoDetected == true
+                val connectTimeout = if (allowDirectResetFailover) LOCAL_PROBE_TIMEOUT_MS else LOCAL_CONNECT_TIMEOUT_MS
                 val localAttempt = runCatching {
-                    connectLocalSocket(dstHost, dstPort, LOCAL_CONNECT_TIMEOUT_MS)
+                    connectLocalSocket(dstHost, dstPort, connectTimeout)
                 }
                 val stream = localAttempt.getOrNull()
                 if (stream != null) {
@@ -745,6 +750,8 @@ class TunPacketEngine(
                     routeReason = probeRes.routeReason,
                     canAutoFailoverOnReset = probeRes.outcome == RouteOutcome.AUTO_LOCAL ||
                         probeRes.outcome == RouteOutcome.AUTO_FALLBACK_LOCAL,
+                    pendingLocalVerification = probeRes.pendingLocalVerification,
+                    pendingLocalDetail = probeRes.pendingLocalDetail,
                     pendingRemoteVerification = probeRes.pendingRemoteVerification,
                     pendingRemoteNote = probeRes.pendingRemoteNote
                 )
@@ -910,20 +917,20 @@ class TunPacketEngine(
             val localProbe = probeLocalTarget(dstHost, dstPort)
             if (localProbe is LocalProbeOutcome.Reachable) {
                 val localStream = localProbe.stream
-                    ?: connectLocalSocket(dstHost, dstPort, LOCAL_CONNECT_TIMEOUT_MS)
-                probeCache[cacheKey] = ProbeDecision.LOCAL_DIRECT
+                    ?: connectLocalSocket(dstHost, dstPort, LOCAL_PROBE_TIMEOUT_MS)
                 myDeferred.complete(ProbeDecision.LOCAL_DIRECT)
                 ProxyTelemetryBus.recordRouteEvent(targetLabel, dstHost, dstPort, RouteOutcome.AUTO_LOCAL)
                 ProxyTelemetryBus.log(
-                    LogLevel.PROTOCOL,
+                    LogLevel.INFO,
                     "分流探测",
-                    "#${sessionId} 首次探测结果 -> $displayTarget:$dstPort | 本地${localProbe.detail}，先走本地直连（正式访问异常将自动转远程）"
+                    "#${sessionId} 首次探测结果 -> $displayTarget:$dstPort | 本地${localProbe.detail}，先走本地直连（待正式访问验证）"
                 )
-                persistAutoRule(cacheKey, RoutingRuleAction.DIRECT, "首次探测: 本地${localProbe.detail}（待正式访问验证）")
                 return ProbeOpenResult(
                     stream = localStream,
                     outcome = RouteOutcome.AUTO_LOCAL,
-                    routeReason = "首次探测本地${localProbe.detail}，走本地直连验证"
+                    routeReason = "首次探测本地${localProbe.detail}，先走本地直连",
+                    pendingLocalVerification = true,
+                    pendingLocalDetail = localProbe.detail
                 )
             }
 
@@ -1029,13 +1036,37 @@ class TunPacketEngine(
         }
     }
 
+    private fun confirmLocalDirectVerified(
+        sessionId: Long,
+        cacheKey: String,
+        detail: String
+    ) {
+        if (probeCache[cacheKey] == ProbeDecision.REMOTE_PROXY) {
+            return
+        }
+        if (probeCache.putIfAbsent(cacheKey, ProbeDecision.LOCAL_DIRECT) != null) {
+            return
+        }
+        val note = if (detail.isNotBlank()) "正式访问本地直连正常 ($detail)" else "正式访问本地直连正常"
+        ProxyTelemetryBus.log(
+            LogLevel.PROTOCOL,
+            "分流探测",
+            "#${sessionId} 正式访问本地直连成功 -> $cacheKey | 已记录本地直连规则"
+        )
+        persistAutoRule(cacheKey, RoutingRuleAction.DIRECT, note)
+    }
+
     private fun confirmRemoteProxyLocked(
         sessionId: Long,
         targetLabel: String,
         cacheKey: String,
         reasonNote: String
     ) {
+        val alreadyLocked = probeCache[cacheKey] == ProbeDecision.REMOTE_PROXY
         markRemoteProxyLocked(targetLabel, cacheKey)
+        if (alreadyLocked) {
+            return
+        }
         val detail = reasonNote.ifBlank { "远程转发验证通过" }
         ProxyTelemetryBus.log(
             LogLevel.PROTOCOL,
@@ -1137,8 +1168,14 @@ class TunPacketEngine(
         return when (decision) {
             ProbeDecision.LOCAL_DIRECT -> {
                 onAttemptOutcome(RouteOutcome.AUTO_LOCAL)
+                val cacheKey = "$targetLabel:$dstPort"
+                val alreadyVerified = probeCache[cacheKey] == ProbeDecision.LOCAL_DIRECT
                 val localAttempt = runCatching {
-                    connectLocalSocket(dstHost, dstPort, LOCAL_CONNECT_TIMEOUT_MS)
+                    connectLocalSocket(
+                        dstHost,
+                        dstPort,
+                        if (alreadyVerified) LOCAL_CONNECT_TIMEOUT_MS else LOCAL_PROBE_TIMEOUT_MS
+                    )
                 }
                 val stream = localAttempt.getOrNull()
                 if (stream != null) {
@@ -1146,7 +1183,13 @@ class TunPacketEngine(
                     ProbeOpenResult(
                         stream = stream,
                         outcome = RouteOutcome.AUTO_LOCAL,
-                        routeReason = "$prefix · 免探测本地直连"
+                        routeReason = if (alreadyVerified) {
+                            "$prefix · 免探测本地直连"
+                        } else {
+                            "$prefix · 先走本地直连"
+                        },
+                        pendingLocalVerification = !alreadyVerified,
+                        pendingLocalDetail = if (alreadyVerified) "" else "端口可达"
                     )
                 } else {
                     val localErr = localAttempt.exceptionOrNull()!!
@@ -1375,6 +1418,7 @@ class TunPacketEngine(
                     var activeStream = routed.stream
                     var activeOutcome = routed.outcome
                     var allowFailover = routed.canAutoFailoverOnReset
+                    val pendingLocalVerification = AtomicBoolean(routed.pendingLocalVerification)
                     val pendingRemoteVerification = AtomicBoolean(routed.pendingRemoteVerification)
                     val pendingRemoteNote = AtomicReference(routed.pendingRemoteNote)
                     currentOutcomeLabel = activeOutcome.label
@@ -1409,14 +1453,21 @@ class TunPacketEngine(
                     while (!isClosed.get()) {
                         val writeFailure = AtomicReference<Throwable?>(null)
                         val readFailure = AtomicReference<Throwable?>(null)
-                        val firstClientWriteSignal = CompletableDeferred<Unit>()
+                        val firstClientWriteSignal = CompletableDeferred<Boolean>()
                         val firstResponseTimedOut = AtomicBoolean(false)
+                        val timedOutAfterMs = AtomicLong(LOCAL_FIRST_RESPONSE_TIMEOUT_MS)
 
                         coroutineScope {
                             val watchdogJob = if (allowFailover && upstreamBytesRead.get() == 0L) {
                                 launch {
-                                    firstClientWriteSignal.await()
-                                    delay(LOCAL_FIRST_RESPONSE_TIMEOUT_MS)
+                                    val isTlsHandshake = firstClientWriteSignal.await()
+                                    val waitMs = if (isTlsHandshake || LocalProbeEvaluator.isHttpsPort(key.dstPort)) {
+                                        LOCAL_TLS_FIRST_RESPONSE_TIMEOUT_MS
+                                    } else {
+                                        LOCAL_FIRST_RESPONSE_TIMEOUT_MS
+                                    }
+                                    timedOutAfterMs.set(waitMs)
+                                    delay(waitMs)
                                     if (allowFailover && upstreamBytesRead.get() == 0L && !isClosed.get() && !appSentFin.get()) {
                                         firstResponseTimedOut.set(true)
                                         runCatching { activeStream.close() }
@@ -1441,7 +1492,12 @@ class TunPacketEngine(
                                         }
                                         activeStream.write(chunk)
                                         clientBytesSent.addAndGet(chunk.size.toLong())
-                                        firstClientWriteSignal.complete(Unit)
+                                        if (!firstClientWriteSignal.isCompleted) {
+                                            val isTlsClientHello = chunk.size >= 3 &&
+                                                chunk[0] == 0x16.toByte() &&
+                                                chunk[1] == 0x03.toByte()
+                                            firstClientWriteSignal.complete(isTlsClientHello)
+                                        }
                                         sessionBytesUp.addAndGet(chunk.size.toLong())
                                         ProxyTelemetryBus.addBytesUp(chunk.size.toLong())
                                         lastActiveMs.set(System.currentTimeMillis())
@@ -1479,15 +1535,24 @@ class TunPacketEngine(
                                         }
 
                                         watchdogJob?.cancel()
-                                        if (upstreamBytesRead.get() == 0L &&
-                                            pendingRemoteVerification.compareAndSet(true, false)
-                                        ) {
-                                            confirmRemoteProxyLocked(
-                                                sessionId = sessionId,
-                                                targetLabel = routed.targetLabel,
-                                                cacheKey = routed.cacheKey,
-                                                reasonNote = pendingRemoteNote.get()
-                                            )
+                                        if (upstreamBytesRead.get() == 0L) {
+                                            if (allowFailover &&
+                                                pendingLocalVerification.compareAndSet(true, false)
+                                            ) {
+                                                confirmLocalDirectVerified(
+                                                    sessionId = sessionId,
+                                                    cacheKey = routed.cacheKey,
+                                                    detail = routed.pendingLocalDetail
+                                                )
+                                            }
+                                            if (pendingRemoteVerification.compareAndSet(true, false)) {
+                                                confirmRemoteProxyLocked(
+                                                    sessionId = sessionId,
+                                                    targetLabel = routed.targetLabel,
+                                                    cacheKey = routed.cacheKey,
+                                                    reasonNote = pendingRemoteNote.get()
+                                                )
+                                            }
                                         }
                                         upstreamBytesRead.addAndGet(read.toLong())
                                         sessionBytesDown.addAndGet(read.toLong())
@@ -1531,7 +1596,7 @@ class TunPacketEngine(
                         ) {
                             when {
                                 firstResponseTimedOut.get() ->
-                                    "本地等待首包响应超时 (${LOCAL_FIRST_RESPONSE_TIMEOUT_MS / 1000}s)"
+                                    "本地等待首包响应超时 (${formatElapsedMs(timedOutAfterMs.get())})"
                                 failure is LocalHttpUnreachableException ->
                                     failure.message ?: "本地返回异常 HTTP 状态"
                                 failure != null && LocalProbeEvaluator.isConnectionResetThrowable(failure) ->
@@ -1548,6 +1613,7 @@ class TunPacketEngine(
 
                         if (earlyLocalFailureReason != null) {
                             allowFailover = false
+                            pendingLocalVerification.set(false)
                             runCatching { activeStream.close() }
                             probeCache.remove(routed.cacheKey)
 
@@ -1782,7 +1848,8 @@ class TunPacketEngine(
         private const val SESSION_IDLE_TIMEOUT_MS = 90_000L
         private const val LOCAL_PROBE_TIMEOUT_MS = 2_200
         private const val LOCAL_CONNECT_TIMEOUT_MS = 5_000
-        private const val LOCAL_FIRST_RESPONSE_TIMEOUT_MS = 6_000L
+        private const val LOCAL_TLS_FIRST_RESPONSE_TIMEOUT_MS = 2_500L
+        private const val LOCAL_FIRST_RESPONSE_TIMEOUT_MS = 4_000L
         private const val MAX_REPLAY_BUFFER_BYTES = 32 * 1024
         private val TUN_LOCAL_IP_INT = IpPacketCodec.ipStringToInt("10.0.0.2")
     }

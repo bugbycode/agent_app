@@ -403,11 +403,20 @@ class ProxyConfigRepository(private val context: Context) {
 
         fun normalizeDecodedRule(rule: RoutingRule): RoutingRule {
             // Any existing PROXY rule (even legacy autoDetected=true) is locked as forced remote forwarding
-            return if (rule.action == RoutingRuleAction.PROXY && rule.autoDetected) {
-                rule.copy(autoDetected = false)
-            } else {
-                rule
+            if (rule.action == RoutingRuleAction.PROXY && rule.autoDetected) {
+                return rule.copy(autoDetected = false)
             }
+            // Migrate stale unverified DIRECT rules written before formal-access verification back to AUTO
+            if (rule.autoDetected &&
+                rule.action == RoutingRuleAction.DIRECT &&
+                rule.note.contains("待正式访问验证")
+            ) {
+                return rule.copy(
+                    action = RoutingRuleAction.AUTO,
+                    note = "待重新探测验证"
+                )
+            }
+            return rule
         }
 
         private const val MAX_AUTO_DETECTED_RULES = 300

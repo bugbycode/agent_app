@@ -867,5 +867,30 @@ class ProxyProtocolUnitTest {
                 port = 443
             )
         )
+        // 4. Stale unverified DIRECT rules written before formal verification migrate back to AUTO
+        val staleDirect = ProxyConfigRepository.normalizeDecodedRule(
+            RoutingRule(
+                id = "s1",
+                pattern = "stale.example.com:443",
+                action = RoutingRuleAction.DIRECT,
+                autoDetected = true,
+                note = "首次探测: 本地端口可达（待正式访问验证）"
+            )
+        )
+        assertEquals(RoutingRuleAction.AUTO, staleDirect.action)
+        assertTrue(staleDirect.autoDetected)
+
+        // Verified local DIRECT rule stays DIRECT
+        val verifiedDirect = ProxyConfigRepository.normalizeDecodedRule(
+            RoutingRule(
+                id = "v1",
+                pattern = "local.example.cn:443",
+                action = RoutingRuleAction.DIRECT,
+                autoDetected = true,
+                note = "正式访问本地直连正常 (端口可达)"
+            )
+        )
+        assertEquals(RoutingRuleAction.DIRECT, verifiedDirect.action)
+        assertTrue(verifiedDirect.autoDetected)
     }
 }
