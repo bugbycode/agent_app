@@ -31,12 +31,10 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.io.BufferedInputStream
-import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.io.FileInputStream
 import java.io.FileOutputStream
-import java.io.InputStream
+import java.io.IOException
 import java.net.ConnectException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -45,22 +43,11 @@ import java.net.InetSocketAddress
 import java.net.NoRouteToHostException
 import java.net.Socket
 import java.net.SocketTimeoutException
-import java.security.SecureRandom
-import java.security.cert.X509Certificate
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
-import javax.net.ssl.HttpsURLConnection
-import javax.net.ssl.SNIHostName
-import javax.net.ssl.SSLContext
-import javax.net.ssl.SSLException
-import javax.net.ssl.SSLHandshakeException
-import javax.net.ssl.SSLSocket
-import javax.net.ssl.SSLSocketFactory
-import javax.net.ssl.TrustManager
-import javax.net.ssl.X509TrustManager
 
 class TunPacketEngine(
     private val vpnService: VpnService,
@@ -86,6 +73,9 @@ class TunPacketEngine(
 
         data class Unreachable(val reason: String) : LocalProbeOutcome
     }
+
+    private class LocalHttpUnreachableException(message: String) : IOException(message)
+    private class RemoteHttpUnreachableException(message: String) : IOException(message)
 
     private val engineExceptionHandler = CoroutineExceptionHandler { _, throwable ->
         if (throwable !is CancellationException && running.get()) {
@@ -141,13 +131,17 @@ class TunPacketEngine(
         val targetLabel: String,
         val cacheKey: String,
         val routeReason: String,
-        val canAutoFailoverOnReset: Boolean
+        val canAutoFailoverOnReset: Boolean,
+        val pendingRemoteVerification: Boolean = false,
+        val pendingRemoteNote: String = ""
     )
 
     private data class ProbeOpenResult(
         val stream: ProxyStream,
         val outcome: RouteOutcome,
-        val routeReason: String
+        val routeReason: String,
+        val pendingRemoteVerification: Boolean = false,
+        val pendingRemoteNote: String = ""
     )
 
     fun updateRoutingConfig(newSettings: ProxySettings, newRules: List<RoutingRule>) {
@@ -681,10 +675,9 @@ class TunPacketEngine(
                     )
                 } else {
                     val localErr = localAttempt.exceptionOrNull()!!
-                    if (allowDirectResetFailover && LocalProbeEvaluator.isConnectionResetThrowable(localErr)) {
-                        tryFailoverOnConnectReset(
+                    if (allowDirectResetFailover) {
+                        tryFailoverOnLocalFailure(
                             sessionId = sessionId,
-                            displayTarget = displayTarget,
                             targetLabel = targetLabel,
                             dstHost = dstHost,
                             dstPort = dstPort,
@@ -750,7 +743,10 @@ class TunPacketEngine(
                     targetLabel = targetLabel,
                     cacheKey = cacheKey,
                     routeReason = probeRes.routeReason,
-                    canAutoFailoverOnReset = probeRes.outcome == RouteOutcome.AUTO_LOCAL
+                    canAutoFailoverOnReset = probeRes.outcome == RouteOutcome.AUTO_LOCAL ||
+                        probeRes.outcome == RouteOutcome.AUTO_FALLBACK_LOCAL,
+                    pendingRemoteVerification = probeRes.pendingRemoteVerification,
+                    pendingRemoteNote = probeRes.pendingRemoteNote
                 )
             }
         }
@@ -902,20 +898,16 @@ class TunPacketEngine(
                 )
             }
 
-            val probeMethod = when {
-                LocalProbeEvaluator.isHttpPort(dstPort) -> "HTTP HEAD"
-                LocalProbeEvaluator.isHttpsPort(dstPort) -> "TLS SNI+HEAD"
-                else -> "TCP 端口连通性"
-            }
             onAttemptOutcome(RouteOutcome.AUTO_LOCAL)
             ProxyTelemetryBus.log(
                 LogLevel.INFO,
                 "分流探测",
-                "#${sessionId} 首次连接探测 -> $displayTarget:$dstPort [源端口:$srcPort] | 开始本地可达性检测 ($probeMethod)"
+                "#${sessionId} 首次连接探测 -> $displayTarget:$dstPort [源端口:$srcPort] | 开始 TCP 端口可达性探测"
             )
 
-            // Step 1: First-time connection tests local reachability (TCP + HTTP/HTTPS L7 check)
-            val localProbe = probeLocalTarget(domain, dstHost, dstPort, dstIp)
+            // Step 1: First-time connection tests TCP port reachability only;
+            // formal access validation decides whether live traffic succeeds locally.
+            val localProbe = probeLocalTarget(dstHost, dstPort)
             if (localProbe is LocalProbeOutcome.Reachable) {
                 val localStream = localProbe.stream
                     ?: connectLocalSocket(dstHost, dstPort, LOCAL_CONNECT_TIMEOUT_MS)
@@ -925,13 +917,13 @@ class TunPacketEngine(
                 ProxyTelemetryBus.log(
                     LogLevel.PROTOCOL,
                     "分流探测",
-                    "#${sessionId} 首次探测结果 -> $displayTarget:$dstPort | 本地可达 (${localProbe.detail})，自动添加本地直连规则"
+                    "#${sessionId} 首次探测结果 -> $displayTarget:$dstPort | 本地${localProbe.detail}，先走本地直连（正式访问异常将自动转远程）"
                 )
-                persistAutoRule(cacheKey, RoutingRuleAction.DIRECT, "首次探测: 本地可达 (${localProbe.detail})")
+                persistAutoRule(cacheKey, RoutingRuleAction.DIRECT, "首次探测: 本地${localProbe.detail}（待正式访问验证）")
                 return ProbeOpenResult(
                     stream = localStream,
                     outcome = RouteOutcome.AUTO_LOCAL,
-                    routeReason = "首次探测本地可达 (${localProbe.detail})"
+                    routeReason = "首次探测本地${localProbe.detail}，走本地直连验证"
                 )
             }
 
@@ -940,10 +932,10 @@ class TunPacketEngine(
             ProxyTelemetryBus.log(
                 LogLevel.INFO,
                 "分流探测",
-                "#${sessionId} 本地探测不可达 -> $displayTarget:$dstPort | 原因: $localReason -> 尝试远程节点 (${profile.protocol.displayName} ${profile.endpoint})"
+                "#${sessionId} 本地端口不可达 -> $displayTarget:$dstPort | 原因: $localReason -> 尝试远程节点 (${profile.protocol.displayName} ${profile.endpoint})"
             )
 
-            // Step 2: Local unreachable -> try remote proxy server (prefer domain name so server resolves cleanly)
+            // Step 2: Port unreachable -> try remote proxy server (prefer domain name so server resolves cleanly)
             val remoteAttempt = runCatching {
                 proxyClient.openStream(
                     targetHost = targetLabel,
@@ -953,37 +945,36 @@ class TunPacketEngine(
             }
             val remoteStream = remoteAttempt.getOrNull()
             if (remoteStream != null) {
-                probeCache[cacheKey] = ProbeDecision.REMOTE_PROXY
-                RoutingRuleMatcher.extractRootDomain(domain)?.let { root ->
-                    probedProxyRootDomains[root] = true
-                    probeCache.keys.removeIf { cachedKey ->
-                        cachedKey != cacheKey && RoutingRuleMatcher.extractRootDomainFromPattern(cachedKey) == root
-                    }
-                }
-                pendingInheritedProxyKeys.add(cacheKey.lowercase())
                 myDeferred.complete(ProbeDecision.REMOTE_PROXY)
                 ProxyTelemetryBus.recordRouteEvent(targetLabel, dstHost, dstPort, RouteOutcome.AUTO_PROXY)
                 ProxyTelemetryBus.log(
-                    LogLevel.PROTOCOL,
+                    LogLevel.INFO,
                     "分流探测",
-                    "#${sessionId} 首次探测结果 -> $displayTarget:$dstPort | $localReason，远程建连成功并锁定为强制远程转发（再次访问不再重测）"
+                    "#${sessionId} 首次探测结果 -> $displayTarget:$dstPort | $localReason，已建立远程转发通道（待远程访问验证成功后锁定规则）"
                 )
-                persistAutoRule(cacheKey, RoutingRuleAction.PROXY, "探测本地不可达($localReason) · 已锁定强制远程转发")
                 return ProbeOpenResult(
                     stream = remoteStream,
                     outcome = RouteOutcome.AUTO_PROXY,
-                    routeReason = "首次探测本地不可达 ($localReason)，切换远程转发"
+                    routeReason = "首次探测本地不可达 ($localReason)，尝试远程转发验证",
+                    pendingRemoteVerification = true,
+                    pendingRemoteNote = "首次探测本地不可达($localReason)"
                 )
             }
 
-            // Step 3: Both unreachable -> do NOT lock a bogus DIRECT rule into persistent storage so next attempt can re-probe cleanly
+            // Step 3: Both unreachable -> ensure no PROXY lock is kept and revert auto rule to AUTO so next attempt still probes local first
+            probeCache.remove(cacheKey)
+            persistAutoRule(
+                cacheKey,
+                RoutingRuleAction.AUTO,
+                "本地($localReason)与服务端均不可达，下次仍先走本地探测"
+            )
             onAttemptOutcome(RouteOutcome.AUTO_FALLBACK_LOCAL)
             myDeferred.complete(ProbeDecision.BOTH_FAILED_LOCAL)
             ProxyTelemetryBus.recordRouteEvent(targetLabel, dstHost, dstPort, RouteOutcome.AUTO_FALLBACK_LOCAL)
             ProxyTelemetryBus.log(
                 LogLevel.WARN,
                 "分流探测",
-                "#${sessionId} 首次探测失败 -> $displayTarget:$dstPort | $localReason 且服务端(${profile.endpoint})不可达，本次未写入规则（下次访问将重试）"
+                "#${sessionId} 首次探测失败 -> $displayTarget:$dstPort | $localReason 且服务端(${profile.endpoint})不可达，未锁定远程规则（下次访问仍先走本地探测）"
             )
             val err = remoteAttempt.exceptionOrNull()
             throw IllegalStateException("本地($localReason)与服务端均不可达 ($targetLabel:$dstPort): ${err?.message}")
@@ -998,221 +989,25 @@ class TunPacketEngine(
     }
 
     private fun probeLocalTarget(
-        domain: String?,
         dstHost: String,
-        dstPort: Int,
-        dstIp: Int
+        dstPort: Int
     ): LocalProbeOutcome {
-        return when {
-            LocalProbeEvaluator.isHttpPort(dstPort) -> probeHttpLocal(domain, dstHost, dstPort)
-            LocalProbeEvaluator.isHttpsPort(dstPort) -> probeHttpsLocal(domain, dstHost, dstPort, dstIp)
-            else -> runCatching {
-                val stream = connectLocalSocket(dstHost, dstPort, LOCAL_PROBE_TIMEOUT_MS)
-                LocalProbeOutcome.Reachable("端口可达", stream)
-            }.getOrElse { err ->
-                LocalProbeOutcome.Unreachable(describeProbeException(err))
-            }
+        return runCatching {
+            val stream = connectLocalSocket(dstHost, dstPort, LOCAL_PROBE_TIMEOUT_MS)
+            LocalProbeOutcome.Reachable("端口可达", stream)
+        }.getOrElse { err ->
+            LocalProbeOutcome.Unreachable(describeProbeException(err))
         }
-    }
-
-    private fun probeHttpLocal(domain: String?, dstHost: String, dstPort: Int): LocalProbeOutcome {
-        val rawSocket = Socket()
-        var tcpConnected = false
-        return try {
-            if (!protectSocket(rawSocket)) {
-                return LocalProbeOutcome.Unreachable("本地探测 protect() 失败")
-            }
-            rawSocket.tcpNoDelay = true
-            rawSocket.soTimeout = LOCAL_PROBE_TIMEOUT_MS
-            rawSocket.connect(InetSocketAddress(dstHost, dstPort), LOCAL_PROBE_TIMEOUT_MS)
-            tcpConnected = true
-
-            val hostHeader = domain ?: dstHost
-            val out = rawSocket.getOutputStream()
-            out.write(LocalProbeEvaluator.buildHeadProbeRequest(hostHeader))
-            out.flush()
-
-            val (statusLine, locationHeader) = readHttpStatusAndLocation(rawSocket.getInputStream())
-            val code = LocalProbeEvaluator.parseHttpStatusCode(statusLine)
-            if (code == null) {
-                runCatching { rawSocket.close() }
-                return runCatching {
-                    val liveStream = connectLocalSocket(dstHost, dstPort, LOCAL_CONNECT_TIMEOUT_MS)
-                    LocalProbeOutcome.Reachable("端口可达 (探测未收到HTTP状态，交由正式访问验证)", liveStream)
-                }.getOrElse { reconnectErr ->
-                    LocalProbeOutcome.Unreachable(describeProbeException(reconnectErr))
-                }
-            }
-            if (LocalProbeEvaluator.isBlockedOrUnreachableHttpStatus(code)) {
-                return LocalProbeOutcome.Unreachable("本地返回 HTTP $code")
-            }
-            if (LocalProbeEvaluator.isLoopbackHijackRedirect(code, locationHeader)) {
-                return LocalProbeOutcome.Unreachable("本地 HTTP 重定向劫持 ($code)")
-            }
-
-            runCatching { rawSocket.close() }
-            val liveStream = connectLocalSocket(dstHost, dstPort, LOCAL_CONNECT_TIMEOUT_MS)
-            LocalProbeOutcome.Reachable("HTTP $code", liveStream)
-        } catch (t: Throwable) {
-            if (LocalProbeEvaluator.shouldIgnoreProbeException(tcpConnected, t)) {
-                runCatching { rawSocket.close() }
-                runCatching {
-                    val liveStream = connectLocalSocket(dstHost, dstPort, LOCAL_CONNECT_TIMEOUT_MS)
-                    LocalProbeOutcome.Reachable("端口可达 (探测忽略连接重置，交由正式访问验证)", liveStream)
-                }.getOrElse { reconnectErr ->
-                    LocalProbeOutcome.Unreachable(describeProbeException(reconnectErr))
-                }
-            } else {
-                LocalProbeOutcome.Unreachable(describeProbeException(t))
-            }
-        } finally {
-            runCatching { rawSocket.close() }
-        }
-    }
-
-    private fun probeHttpsLocal(
-        domain: String?,
-        dstHost: String,
-        dstPort: Int,
-        dstIp: Int
-    ): LocalProbeOutcome {
-        val rawSocket = Socket()
-        var sslSocket: SSLSocket? = null
-        var ownershipTransferred = false
-        var tcpConnected = false
-        return try {
-            if (!protectSocket(rawSocket)) {
-                return LocalProbeOutcome.Unreachable("本地探测 protect() 失败")
-            }
-            rawSocket.tcpNoDelay = true
-            rawSocket.soTimeout = LOCAL_PROBE_TIMEOUT_MS
-            rawSocket.connect(InetSocketAddress(dstHost, dstPort), LOCAL_PROBE_TIMEOUT_MS)
-            tcpConnected = true
-
-            if (domain.isNullOrBlank()) {
-                // Without SNI domain, keep raw TCP socket to avoid false CDN 403/handshake rejection
-                val stream = SocketProxyStream(rawSocket)
-                ownershipTransferred = true
-                return LocalProbeOutcome.Reachable("HTTPS 端口可达", stream)
-            }
-
-            val isPrivateLan = IpPacketCodec.isPrivateOrReservedIp(dstIp)
-            val factory = if (isPrivateLan) {
-                createTrustAllSslSocketFactory()
-            } else {
-                SSLSocketFactory.getDefault() as SSLSocketFactory
-            }
-
-            sslSocket = (factory.createSocket(rawSocket, domain, dstPort, true) as SSLSocket).apply {
-                useClientMode = true
-                soTimeout = LOCAL_PROBE_TIMEOUT_MS
-                val params = sslParameters
-                params.serverNames = listOf(SNIHostName(domain))
-                sslParameters = params
-            }
-            sslSocket.startHandshake()
-
-            if (!isPrivateLan && !HttpsURLConnection.getDefaultHostnameVerifier().verify(domain, sslSocket.session)) {
-                return LocalProbeOutcome.Unreachable("本地 HTTPS 证书域名不匹配")
-            }
-
-            val out = sslSocket.getOutputStream()
-            out.write(LocalProbeEvaluator.buildHeadProbeRequest(domain))
-            out.flush()
-
-            val (statusLine, locationHeader) = readHttpStatusAndLocation(sslSocket.getInputStream())
-            val code = LocalProbeEvaluator.parseHttpStatusCode(statusLine)
-            if (code == null) {
-                runCatching { sslSocket.close() }
-                runCatching { rawSocket.close() }
-                return runCatching {
-                    val liveStream = connectLocalSocket(dstHost, dstPort, LOCAL_CONNECT_TIMEOUT_MS)
-                    LocalProbeOutcome.Reachable("HTTPS 端口可达 (探测未收到HTTP状态，交由正式访问验证)", liveStream)
-                }.getOrElse { reconnectErr ->
-                    LocalProbeOutcome.Unreachable(describeProbeException(reconnectErr))
-                }
-            }
-            if (LocalProbeEvaluator.isBlockedOrUnreachableHttpStatus(code)) {
-                return LocalProbeOutcome.Unreachable("本地返回 HTTPS $code")
-            }
-            if (LocalProbeEvaluator.isLoopbackHijackRedirect(code, locationHeader)) {
-                return LocalProbeOutcome.Unreachable("本地 HTTPS 重定向劫持 ($code)")
-            }
-
-            runCatching { sslSocket.close() }
-            val liveStream = connectLocalSocket(dstHost, dstPort, LOCAL_CONNECT_TIMEOUT_MS)
-            LocalProbeOutcome.Reachable("HTTPS $code", liveStream)
-        } catch (t: Throwable) {
-            if (LocalProbeEvaluator.shouldIgnoreProbeException(tcpConnected, t)) {
-                runCatching { sslSocket?.close() }
-                runCatching { rawSocket.close() }
-                runCatching {
-                    val liveStream = connectLocalSocket(dstHost, dstPort, LOCAL_CONNECT_TIMEOUT_MS)
-                    LocalProbeOutcome.Reachable("HTTPS 端口可达 (探测忽略连接重置，交由正式访问验证)", liveStream)
-                }.getOrElse { reconnectErr ->
-                    LocalProbeOutcome.Unreachable(describeProbeException(reconnectErr))
-                }
-            } else {
-                LocalProbeOutcome.Unreachable(describeProbeException(t))
-            }
-        } finally {
-            if (!ownershipTransferred) {
-                runCatching { sslSocket?.close() }
-                runCatching { rawSocket.close() }
-            }
-        }
-    }
-
-    private fun readHttpStatusAndLocation(input: InputStream): Pair<String?, String?> {
-        val buffered = BufferedInputStream(input, 4096)
-        val headerBuf = ByteArrayOutputStream(1024)
-        var prev1 = 0
-        var prev2 = 0
-        var prev3 = 0
-        while (headerBuf.size() < 8192) {
-            val b = buffered.read()
-            if (b < 0) break
-            headerBuf.write(b)
-            // Stop at \r\n\r\n or \n\n so Keep-Alive connections return immediately
-            if ((prev3 == '\r'.code && prev2 == '\n'.code && prev1 == '\r'.code && b == '\n'.code) ||
-                (prev1 == '\n'.code && b == '\n'.code)
-            ) {
-                break
-            }
-            prev3 = prev2
-            prev2 = prev1
-            prev1 = b
-        }
-        val text = headerBuf.toString(Charsets.ISO_8859_1.name())
-        if (text.isBlank()) return null to null
-        val lines = text.lineSequence().toList()
-        val statusLine = lines.firstOrNull { it.isNotBlank() }
-        val locationHeader = lines.firstOrNull {
-            it.startsWith("location:", ignoreCase = true)
-        }?.substringAfter(':')?.trim()
-        return statusLine to locationHeader
-    }
-
-    private fun createTrustAllSslSocketFactory(): SSLSocketFactory {
-        val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
-            override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
-            override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
-            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-        })
-        return SSLContext.getInstance("TLS").apply {
-            init(null, trustAll, SecureRandom())
-        }.socketFactory
     }
 
     private fun describeProbeException(t: Throwable): String {
         val root = generateSequence(t) { it.cause }.lastOrNull() ?: t
         return when {
             LocalProbeEvaluator.isConnectionResetThrowable(t) -> "本地连接被重置 (Connection reset)"
-            t is SocketTimeoutException || root is SocketTimeoutException -> "本地连接或响应超时"
+            t is SocketTimeoutException || root is SocketTimeoutException -> "本地端口连接超时"
             t is ConnectException || root is ConnectException -> "本地端口拒绝连接"
             t is NoRouteToHostException || root is NoRouteToHostException -> "本地网络/网关不可达"
-            t is SSLHandshakeException || t is SSLException -> "本地 TLS/HTTPS 握手失败"
-            else -> "本地不可达 (${root.message ?: t.javaClass.simpleName})"
+            else -> "本地端口不可达 (${root.message ?: t.javaClass.simpleName})"
         }
     }
 
@@ -1234,9 +1029,49 @@ class TunPacketEngine(
         }
     }
 
-    private suspend fun tryFailoverOnConnectReset(
+    private fun confirmRemoteProxyLocked(
         sessionId: Long,
-        displayTarget: String,
+        targetLabel: String,
+        cacheKey: String,
+        reasonNote: String
+    ) {
+        markRemoteProxyLocked(targetLabel, cacheKey)
+        val detail = reasonNote.ifBlank { "远程转发验证通过" }
+        ProxyTelemetryBus.log(
+            LogLevel.PROTOCOL,
+            "分流探测",
+            "#${sessionId} 远程转发访问成功 -> $cacheKey | $detail，已锁定强制远程转发（再次访问不再重测）"
+        )
+        persistAutoRule(
+            cacheKey,
+            RoutingRuleAction.PROXY,
+            "$detail · 已锁定强制远程转发"
+        )
+    }
+
+    private fun handlePendingRemoteVerificationFailed(
+        sessionId: Long,
+        cacheKey: String,
+        remoteReason: String
+    ) {
+        if (probeCache[cacheKey] == ProbeDecision.REMOTE_PROXY) {
+            return
+        }
+        probeCache.remove(cacheKey)
+        persistAutoRule(
+            cacheKey,
+            RoutingRuleAction.AUTO,
+            "本地与远程转发均无法访问($remoteReason)，下次仍先走本地探测"
+        )
+        ProxyTelemetryBus.log(
+            LogLevel.WARN,
+            "分流探测",
+            "#${sessionId} 远程转发同样无法访问 ($remoteReason) -> $cacheKey 未锁定远程规则，下次访问仍先走本地探测"
+        )
+    }
+
+    private suspend fun tryFailoverOnLocalFailure(
+        sessionId: Long,
         targetLabel: String,
         dstHost: String,
         dstPort: Int,
@@ -1244,6 +1079,7 @@ class TunPacketEngine(
         localErr: Throwable
     ): RoutedStreamResult {
         probeCache.remove(cacheKey)
+        val failReason = describeProbeException(localErr)
         val remoteAttempt = runCatching {
             proxyClient.openStream(
                 targetHost = targetLabel,
@@ -1253,16 +1089,15 @@ class TunPacketEngine(
         }
         val remoteStream = remoteAttempt.getOrNull()
         if (remoteStream != null) {
-            markRemoteProxyLocked(targetLabel, cacheKey)
-            ProxyTelemetryBus.log(
-                LogLevel.PROTOCOL,
-                "分流探测",
-                "#${sessionId} 正式访问本地连接被重置 (${localErr.message ?: "Connection reset"}) -> $cacheKey 判定本地不可达，已锁定强制远程转发"
-            )
             persistAutoRule(
                 cacheKey,
-                RoutingRuleAction.PROXY,
-                "正式访问连接被重置(Connection reset) · 已锁定强制远程转发"
+                RoutingRuleAction.AUTO,
+                "正式访问本地异常($failReason)，待远程转发验证"
+            )
+            ProxyTelemetryBus.log(
+                LogLevel.INFO,
+                "分流探测",
+                "#${sessionId} 正式访问本地异常 ($failReason) -> $cacheKey 已建立远程转发通道（待远程访问验证成功后锁定规则）"
             )
             ProxyTelemetryBus.recordRouteEvent(targetLabel, dstHost, dstPort, RouteOutcome.AUTO_PROXY)
             return RoutedStreamResult(
@@ -1270,19 +1105,21 @@ class TunPacketEngine(
                 outcome = RouteOutcome.AUTO_PROXY,
                 targetLabel = targetLabel,
                 cacheKey = cacheKey,
-                routeReason = "正式访问本地连接被重置，已自动转远程转发",
-                canAutoFailoverOnReset = false
+                routeReason = "正式访问本地不可达($failReason)，已临时转远程转发验证",
+                canAutoFailoverOnReset = false,
+                pendingRemoteVerification = true,
+                pendingRemoteNote = "正式访问本地不可达($failReason)"
             )
         } else {
             ProxyTelemetryBus.log(
                 LogLevel.WARN,
                 "分流探测",
-                "#${sessionId} 正式访问本地连接被重置，尝试切换远程转发(${profile.endpoint})失败: ${remoteAttempt.exceptionOrNull()?.message}"
+                "#${sessionId} 正式访问本地异常 ($failReason)，尝试切换远程转发(${profile.endpoint})失败: ${remoteAttempt.exceptionOrNull()?.message}，下次仍先走本地探测"
             )
             persistAutoRule(
                 cacheKey,
                 RoutingRuleAction.AUTO,
-                "正式访问连接被重置且服务端暂不可达，待重测"
+                "正式访问异常($failReason)且服务端暂不可达，下次仍先走本地探测"
             )
             throw localErr
         }
@@ -1313,56 +1150,79 @@ class TunPacketEngine(
                     )
                 } else {
                     val localErr = localAttempt.exceptionOrNull()!!
+                    val failReason = describeProbeException(localErr)
                     val cacheKey = "$targetLabel:$dstPort"
-                    if (LocalProbeEvaluator.isConnectionResetThrowable(localErr)) {
-                        probeCache.remove(cacheKey)
-                        val remoteAttempt = runCatching {
-                            proxyClient.openStream(
-                                targetHost = targetLabel,
-                                targetPort = dstPort,
-                                socketProtector = { protectSocket(it) }
-                            )
-                        }
-                        val remoteStream = remoteAttempt.getOrNull()
-                        if (remoteStream != null) {
-                            onAttemptOutcome(RouteOutcome.AUTO_PROXY)
-                            markRemoteProxyLocked(targetLabel, cacheKey)
-                            ProxyTelemetryBus.log(
-                                LogLevel.PROTOCOL,
-                                "分流探测",
-                                "正式访问本地连接被重置 (${localErr.message ?: "Connection reset"}) -> $cacheKey 判定本地不可达，已锁定强制远程转发"
-                            )
-                            persistAutoRule(
-                                cacheKey,
-                                RoutingRuleAction.PROXY,
-                                "正式访问连接被重置(Connection reset) · 已锁定强制远程转发"
-                            )
-                            ProxyTelemetryBus.recordRouteEvent(targetLabel, dstHost, dstPort, RouteOutcome.AUTO_PROXY)
-                            ProbeOpenResult(
-                                stream = remoteStream,
-                                outcome = RouteOutcome.AUTO_PROXY,
-                                routeReason = "正式访问本地连接被重置，已自动转远程转发"
-                            )
-                        } else {
-                            throw localErr
-                        }
+                    probeCache.remove(cacheKey)
+                    val remoteAttempt = runCatching {
+                        proxyClient.openStream(
+                            targetHost = targetLabel,
+                            targetPort = dstPort,
+                            socketProtector = { protectSocket(it) }
+                        )
+                    }
+                    val remoteStream = remoteAttempt.getOrNull()
+                    if (remoteStream != null) {
+                        onAttemptOutcome(RouteOutcome.AUTO_PROXY)
+                        persistAutoRule(
+                            cacheKey,
+                            RoutingRuleAction.AUTO,
+                            "正式访问本地异常($failReason)，待远程转发验证"
+                        )
+                        ProxyTelemetryBus.log(
+                            LogLevel.INFO,
+                            "分流探测",
+                            "正式访问本地异常 ($failReason) -> $cacheKey 已建立远程转发通道（待远程访问验证成功后锁定规则）"
+                        )
+                        ProxyTelemetryBus.recordRouteEvent(targetLabel, dstHost, dstPort, RouteOutcome.AUTO_PROXY)
+                        ProbeOpenResult(
+                            stream = remoteStream,
+                            outcome = RouteOutcome.AUTO_PROXY,
+                            routeReason = "正式访问本地不可达($failReason)，已临时转远程转发验证",
+                            pendingRemoteVerification = true,
+                            pendingRemoteNote = "正式访问本地不可达($failReason)"
+                        )
                     } else {
+                        persistAutoRule(
+                            cacheKey,
+                            RoutingRuleAction.AUTO,
+                            "正式访问异常($failReason)且服务端暂不可达，下次仍先走本地探测"
+                        )
                         throw localErr
                     }
                 }
             }
             ProbeDecision.REMOTE_PROXY -> {
                 onAttemptOutcome(RouteOutcome.AUTO_PROXY)
-                val stream = proxyClient.openStream(
-                    targetHost = targetLabel,
-                    targetPort = dstPort,
-                    socketProtector = { protectSocket(it) }
-                )
+                val cacheKey = "$targetLabel:$dstPort"
+                val alreadyVerified = probeCache[cacheKey] == ProbeDecision.REMOTE_PROXY
+                val stream = runCatching {
+                    proxyClient.openStream(
+                        targetHost = targetLabel,
+                        targetPort = dstPort,
+                        socketProtector = { protectSocket(it) }
+                    )
+                }.getOrElse { err ->
+                    if (!alreadyVerified) {
+                        probeCache.remove(cacheKey)
+                        persistAutoRule(
+                            cacheKey,
+                            RoutingRuleAction.AUTO,
+                            "远程转发通道建连失败，下次仍先走本地探测"
+                        )
+                    }
+                    throw err
+                }
                 ProxyTelemetryBus.recordRouteEvent(targetLabel, dstHost, dstPort, RouteOutcome.AUTO_PROXY)
                 ProbeOpenResult(
                     stream = stream,
                     outcome = RouteOutcome.AUTO_PROXY,
-                    routeReason = "$prefix · 免探测远程转发"
+                    routeReason = if (alreadyVerified) {
+                        "$prefix · 免探测远程转发"
+                    } else {
+                        "$prefix · 尝试远程转发（待验证）"
+                    },
+                    pendingRemoteVerification = !alreadyVerified,
+                    pendingRemoteNote = if (alreadyVerified) "" else "并发远程转发验证"
                 )
             }
             ProbeDecision.BOTH_FAILED_LOCAL -> {
@@ -1515,6 +1375,8 @@ class TunPacketEngine(
                     var activeStream = routed.stream
                     var activeOutcome = routed.outcome
                     var allowFailover = routed.canAutoFailoverOnReset
+                    val pendingRemoteVerification = AtomicBoolean(routed.pendingRemoteVerification)
+                    val pendingRemoteNote = AtomicReference(routed.pendingRemoteNote)
                     currentOutcomeLabel = activeOutcome.label
                     upstreamStream = activeStream
                     established.set(true)
@@ -1547,8 +1409,23 @@ class TunPacketEngine(
                     while (!isClosed.get()) {
                         val writeFailure = AtomicReference<Throwable?>(null)
                         val readFailure = AtomicReference<Throwable?>(null)
+                        val firstClientWriteSignal = CompletableDeferred<Unit>()
+                        val firstResponseTimedOut = AtomicBoolean(false)
 
                         coroutineScope {
+                            val watchdogJob = if (allowFailover && upstreamBytesRead.get() == 0L) {
+                                launch {
+                                    firstClientWriteSignal.await()
+                                    delay(LOCAL_FIRST_RESPONSE_TIMEOUT_MS)
+                                    if (allowFailover && upstreamBytesRead.get() == 0L && !isClosed.get() && !appSentFin.get()) {
+                                        firstResponseTimedOut.set(true)
+                                        runCatching { activeStream.close() }
+                                    }
+                                }
+                            } else {
+                                null
+                            }
+
                             val writerJob = launch {
                                 try {
                                     for (chunk in outboundToProxy) {
@@ -1564,6 +1441,7 @@ class TunPacketEngine(
                                         }
                                         activeStream.write(chunk)
                                         clientBytesSent.addAndGet(chunk.size.toLong())
+                                        firstClientWriteSignal.complete(Unit)
                                         sessionBytesUp.addAndGet(chunk.size.toLong())
                                         ProxyTelemetryBus.addBytesUp(chunk.size.toLong())
                                         lastActiveMs.set(System.currentTimeMillis())
@@ -1585,12 +1463,37 @@ class TunPacketEngine(
                                         if (read < 0) break
                                         if (read == 0) continue
 
+                                        val payload = readBuf.copyOfRange(0, read)
+                                        if ((allowFailover || pendingRemoteVerification.get()) &&
+                                            upstreamBytesRead.get() == 0L &&
+                                            LocalProbeEvaluator.isHttpPort(key.dstPort)
+                                        ) {
+                                            val unreachableHttp = LocalProbeEvaluator.describeUnreachableHttpResponse(payload)
+                                            if (unreachableHttp != null) {
+                                                if (allowFailover) {
+                                                    throw LocalHttpUnreachableException(unreachableHttp)
+                                                } else {
+                                                    throw RemoteHttpUnreachableException(unreachableHttp)
+                                                }
+                                            }
+                                        }
+
+                                        watchdogJob?.cancel()
+                                        if (upstreamBytesRead.get() == 0L &&
+                                            pendingRemoteVerification.compareAndSet(true, false)
+                                        ) {
+                                            confirmRemoteProxyLocked(
+                                                sessionId = sessionId,
+                                                targetLabel = routed.targetLabel,
+                                                cacheKey = routed.cacheKey,
+                                                reasonNote = pendingRemoteNote.get()
+                                            )
+                                        }
                                         upstreamBytesRead.addAndGet(read.toLong())
                                         sessionBytesDown.addAndGet(read.toLong())
                                         lastActiveMs.set(System.currentTimeMillis())
                                         ProxyTelemetryBus.addBytesDown(read.toLong())
 
-                                        val payload = readBuf.copyOfRange(0, read)
                                         val seq = serverSeq.getAndAdd(read.toLong()) and 0xFFFFFFFFL
                                         val dataPkt = IpPacketCodec.buildTcpPacket(
                                             srcIp = key.dstIp,
@@ -1616,20 +1519,34 @@ class TunPacketEngine(
                             }
 
                             readerJob.join()
+                            watchdogJob?.cancel()
                             writerJob.cancel()
                         }
 
                         val failure = writeFailure.get() ?: readFailure.get()
-                        val earlyResetOnLocal = allowFailover &&
+                        val earlyLocalFailureReason: String? = if (
+                            allowFailover &&
                             upstreamBytesRead.get() == 0L &&
-                            !isClosed.get() &&
-                            (
-                                (failure != null && LocalProbeEvaluator.isConnectionResetThrowable(failure)) ||
-                                    (failure == null && clientBytesSent.get() > 0L && !appSentFin.get() &&
-                                        (LocalProbeEvaluator.isHttpPort(key.dstPort) || LocalProbeEvaluator.isHttpsPort(key.dstPort)))
-                                )
+                            !isClosed.get()
+                        ) {
+                            when {
+                                firstResponseTimedOut.get() ->
+                                    "本地等待首包响应超时 (${LOCAL_FIRST_RESPONSE_TIMEOUT_MS / 1000}s)"
+                                failure is LocalHttpUnreachableException ->
+                                    failure.message ?: "本地返回异常 HTTP 状态"
+                                failure != null && LocalProbeEvaluator.isConnectionResetThrowable(failure) ->
+                                    "本地连接被重置 (${failure.message ?: "Connection reset"})"
+                                failure != null ->
+                                    "本地访问异常 (${failure.message ?: failure.javaClass.simpleName})"
+                                clientBytesSent.get() > 0L && !appSentFin.get() ->
+                                    "本地无有效响应即断开 (EOF)"
+                                else -> null
+                            }
+                        } else {
+                            null
+                        }
 
-                        if (earlyResetOnLocal) {
+                        if (earlyLocalFailureReason != null) {
                             allowFailover = false
                             runCatching { activeStream.close() }
                             probeCache.remove(routed.cacheKey)
@@ -1643,27 +1560,36 @@ class TunPacketEngine(
                             }
                             val remoteStream = remoteAttempt.getOrNull()
                             if (remoteStream != null) {
-                                markRemoteProxyLocked(routed.targetLabel, routed.cacheKey)
-                                ProxyTelemetryBus.log(
-                                    LogLevel.PROTOCOL,
-                                    "分流探测",
-                                    "#${sessionId} 正式访问本地连接被重置 (${failure?.message ?: "对端提前断开"}) -> ${routed.cacheKey} 判定本地不可达，已锁定强制远程转发"
-                                )
                                 persistAutoRule(
                                     routed.cacheKey,
-                                    RoutingRuleAction.PROXY,
-                                    "正式访问连接被重置(Connection reset) · 已锁定强制远程转发"
+                                    RoutingRuleAction.AUTO,
+                                    "正式访问本地异常($earlyLocalFailureReason)，待远程转发验证"
                                 )
-
                                 if (!replayOverflowed) {
                                     activeStream = remoteStream
                                     upstreamStream = remoteStream
                                     activeOutcome = RouteOutcome.AUTO_PROXY
                                     currentOutcomeLabel = activeOutcome.label
-                                    for (chunk in initialClientChunks) {
-                                        remoteStream.write(chunk)
+                                    pendingRemoteNote.set("正式访问本地不可达($earlyLocalFailureReason)")
+
+                                    val replayAttempt = runCatching {
+                                        for (chunk in initialClientChunks) {
+                                            remoteStream.write(chunk)
+                                        }
                                     }
+                                    if (replayAttempt.isFailure) {
+                                        val replayErr = replayAttempt.exceptionOrNull()!!
+                                        runCatching { remoteStream.close() }
+                                        handlePendingRemoteVerificationFailed(
+                                            sessionId = sessionId,
+                                            cacheKey = routed.cacheKey,
+                                            remoteReason = "重放首包到远程通道异常 (${replayErr.message ?: replayErr.javaClass.simpleName})"
+                                        )
+                                        throw replayErr
+                                    }
+
                                     initialClientChunks.clear()
+                                    pendingRemoteVerification.set(true)
                                     ProxyTelemetryBus.recordRouteEvent(
                                         routed.targetLabel,
                                         dstHost,
@@ -1671,28 +1597,66 @@ class TunPacketEngine(
                                         RouteOutcome.AUTO_PROXY
                                     )
                                     ProxyTelemetryBus.log(
-                                        LogLevel.PROTOCOL,
+                                        LogLevel.INFO,
                                         activeOutcome.label,
-                                        "#${sessionId} 切换远程重连 -> $displayTarget:${key.dstPort} | 原因: 正式访问本地连接被重置，已自动转远程转发"
+                                        "#${sessionId} 切换远程重连 -> $displayTarget:${key.dstPort} | 原因: $earlyLocalFailureReason，已临时转远程转发（待验证成功后锁定规则）"
                                     )
                                     continue
                                 } else {
                                     runCatching { remoteStream.close() }
-                                    throw failure ?: IllegalStateException("正式访问本地连接被重置，已锁定远程转发，请重试连接")
+                                    persistAutoRule(
+                                        routed.cacheKey,
+                                        RoutingRuleAction.AUTO,
+                                        "正式访问异常($earlyLocalFailureReason)且首包缓存超限，未锁定远程规则"
+                                    )
+                                    throw failure ?: IllegalStateException("正式访问本地不可达($earlyLocalFailureReason)，首包缓存超限请重试")
                                 }
                             } else {
                                 ProxyTelemetryBus.log(
                                     LogLevel.WARN,
                                     "分流探测",
-                                    "#${sessionId} 正式访问本地连接被重置，尝试切换远程转发(${profile.endpoint})失败: ${remoteAttempt.exceptionOrNull()?.message}"
+                                    "#${sessionId} 正式访问本地异常($earlyLocalFailureReason)，尝试切换远程转发(${profile.endpoint})失败: ${remoteAttempt.exceptionOrNull()?.message}，下次仍先走本地探测"
                                 )
                                 persistAutoRule(
                                     routed.cacheKey,
                                     RoutingRuleAction.AUTO,
-                                    "正式访问连接被重置且服务端暂不可达，待重测"
+                                    "正式访问异常($earlyLocalFailureReason)且服务端暂不可达，下次仍先走本地探测"
                                 )
                                 throw failure ?: (remoteAttempt.exceptionOrNull()
-                                    ?: IllegalStateException("正式访问本地连接被重置且服务端不可达 (${routed.cacheKey})"))
+                                    ?: IllegalStateException("正式访问本地不可达($earlyLocalFailureReason)且服务端不可达 (${routed.cacheKey})"))
+                            }
+                        }
+
+                        val pendingRemoteFailureReason: String? = if (
+                            pendingRemoteVerification.get() &&
+                            upstreamBytesRead.get() == 0L &&
+                            !isClosed.get()
+                        ) {
+                            when {
+                                failure is RemoteHttpUnreachableException ->
+                                    failure.message ?: "远程返回异常 HTTP 状态"
+                                failure != null && LocalProbeEvaluator.isConnectionResetThrowable(failure) ->
+                                    "远程连接被重置 (${failure.message ?: "Connection reset"})"
+                                failure != null ->
+                                    "远程访问异常 (${failure.message ?: failure.javaClass.simpleName})"
+                                !appSentFin.get() ->
+                                    if (clientBytesSent.get() > 0L) "远程无有效响应即断开 (EOF)" else "远程建连后立即断开 (EOF)"
+                                else -> null
+                            }
+                        } else {
+                            null
+                        }
+
+                        if (pendingRemoteFailureReason != null &&
+                            pendingRemoteVerification.compareAndSet(true, false)
+                        ) {
+                            handlePendingRemoteVerificationFailed(
+                                sessionId = sessionId,
+                                cacheKey = routed.cacheKey,
+                                remoteReason = pendingRemoteFailureReason
+                            )
+                            if (failure == null) {
+                                throw IllegalStateException("远程转发同样无法访问 ($pendingRemoteFailureReason)")
                             }
                         }
 
@@ -1818,6 +1782,7 @@ class TunPacketEngine(
         private const val SESSION_IDLE_TIMEOUT_MS = 90_000L
         private const val LOCAL_PROBE_TIMEOUT_MS = 2_200
         private const val LOCAL_CONNECT_TIMEOUT_MS = 5_000
+        private const val LOCAL_FIRST_RESPONSE_TIMEOUT_MS = 6_000L
         private const val MAX_REPLAY_BUFFER_BYTES = 32 * 1024
         private val TUN_LOCAL_IP_INT = IpPacketCodec.ipStringToInt("10.0.0.2")
     }

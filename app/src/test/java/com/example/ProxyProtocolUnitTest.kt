@@ -771,5 +771,101 @@ class ProxyProtocolUnitTest {
         assertFalse(LocalProbeEvaluator.shouldIgnoreProbeException(tcpConnected = false, java.net.SocketException("Connection reset")))
         assertFalse(LocalProbeEvaluator.shouldIgnoreProbeException(tcpConnected = true, java.net.SocketTimeoutException("Read timed out")))
         assertFalse(LocalProbeEvaluator.shouldIgnoreProbeException(tcpConnected = true, java.net.ConnectException("Connection refused")))
+
+        // Formal access HTTP response evaluator detects blocked HTTP & loopback hijacks
+        assertNotNull(
+            LocalProbeEvaluator.describeUnreachableHttpResponse(
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".toByteArray()
+            )
+        )
+        assertNotNull(
+            LocalProbeEvaluator.describeUnreachableHttpResponse(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1/blocked\r\n\r\n".toByteArray()
+            )
+        )
+        assertNull(
+            LocalProbeEvaluator.describeUnreachableHttpResponse(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n".toByteArray()
+            )
+        )
+    }
+
+    @Test
+    fun `when remote forwarding also fails after local failure rule reverts to auto so next visit still probes local first`() {
+        // 1. Initial port probe succeeded locally -> temporary auto DIRECT rule saved
+        var rules = ProxyConfigRepository.applyAutoDetectedRule(
+            current = emptyList(),
+            pattern = "flaky.example.com:443",
+            action = RoutingRuleAction.DIRECT,
+            note = "首次探测: 本地端口可达（待正式访问验证）",
+            now = 1000L
+        )
+        assertEquals(
+            RoutingRuleAction.DIRECT,
+            RoutingRuleMatcher.evaluate(
+                domain = "flaky.example.com",
+                ipInt = IpPacketCodec.ipStringToInt("93.184.216.34"),
+                rules = rules,
+                defaultMode = DefaultRoutingMode.AUTO_PROBE_LOCAL_FIRST,
+                legacyBypassLan = false,
+                port = 443
+            )
+        )
+
+        // 2. Formal access fails locally AND remote forwarding also fails -> reverted back to AUTO (not PROXY)
+        rules = ProxyConfigRepository.applyAutoDetectedRule(
+            current = rules,
+            pattern = "flaky.example.com:443",
+            action = RoutingRuleAction.AUTO,
+            note = "本地与远程转发均无法访问，下次仍先走本地探测",
+            now = 2000L
+        )
+        val reverted = rules.first { it.pattern == "flaky.example.com:443" }
+        assertEquals(RoutingRuleAction.AUTO, reverted.action)
+        assertTrue(reverted.autoDetected)
+        assertEquals(
+            RoutingRuleAction.AUTO,
+            RoutingRuleMatcher.evaluate(
+                domain = "flaky.example.com",
+                ipInt = IpPacketCodec.ipStringToInt("93.184.216.34"),
+                rules = rules,
+                defaultMode = DefaultRoutingMode.AUTO_PROBE_LOCAL_FIRST,
+                legacyBypassLan = false,
+                port = 443
+            )
+        )
+        // Sibling domain must also stay AUTO (never falsely inherited as PROXY)
+        assertEquals(
+            RoutingRuleAction.AUTO,
+            RoutingRuleMatcher.evaluate(
+                domain = "img.example.com",
+                ipInt = IpPacketCodec.ipStringToInt("93.184.216.35"),
+                rules = rules,
+                defaultMode = DefaultRoutingMode.AUTO_PROBE_LOCAL_FIRST,
+                legacyBypassLan = false,
+                port = 443
+            )
+        )
+
+        // 3. When no prior rule exists and both local & remote fail, AUTO leaves rules list clean (still probes local first)
+        val emptyAfterBothFail = ProxyConfigRepository.applyAutoDetectedRule(
+            current = emptyList(),
+            pattern = "dead.example.org:443",
+            action = RoutingRuleAction.AUTO,
+            note = "本地与远程转发均无法访问，下次仍先走本地探测",
+            now = 3000L
+        )
+        assertTrue(emptyAfterBothFail.isEmpty())
+        assertEquals(
+            RoutingRuleAction.AUTO,
+            RoutingRuleMatcher.evaluate(
+                domain = "dead.example.org",
+                ipInt = IpPacketCodec.ipStringToInt("93.184.216.36"),
+                rules = emptyAfterBothFail,
+                defaultMode = DefaultRoutingMode.AUTO_PROBE_LOCAL_FIRST,
+                legacyBypassLan = false,
+                port = 443
+            )
+        )
     }
 }

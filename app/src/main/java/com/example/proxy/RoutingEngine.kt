@@ -463,6 +463,30 @@ object LocalProbeEvaluator {
         return tcpConnected && isConnectionResetThrowable(throwable)
     }
 
+    fun parseHttpStatusAndLocationFromBytes(bytes: ByteArray): Pair<Int?, String?> {
+        if (bytes.isEmpty()) return null to null
+        val text = bytes.toString(Charsets.ISO_8859_1)
+        val lines = text.lineSequence().toList()
+        val statusLine = lines.firstOrNull { it.isNotBlank() }
+        val code = parseHttpStatusCode(statusLine) ?: return null to null
+        val location = lines.firstOrNull {
+            it.startsWith("location:", ignoreCase = true)
+        }?.substringAfter(':')?.trim()
+        return code to location
+    }
+
+    fun describeUnreachableHttpResponse(bytes: ByteArray): String? {
+        val (code, location) = parseHttpStatusAndLocationFromBytes(bytes)
+        if (code == null) return null
+        if (isBlockedOrUnreachableHttpStatus(code)) {
+            return "本地返回异常 HTTP $code"
+        }
+        if (isLoopbackHijackRedirect(code, location)) {
+            return "本地返回重定向劫持 ($code)"
+        }
+        return null
+    }
+
     fun buildHeadProbeRequest(hostHeader: String): ByteArray {
         return buildString {
             append("HEAD / HTTP/1.1\r\n")
