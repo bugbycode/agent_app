@@ -459,6 +459,10 @@ object LocalProbeEvaluator {
         return false
     }
 
+    fun shouldIgnoreProbeException(tcpConnected: Boolean, throwable: Throwable?): Boolean {
+        return tcpConnected && isConnectionResetThrowable(throwable)
+    }
+
     fun buildHeadProbeRequest(hostHeader: String): ByteArray {
         return buildString {
             append("HEAD / HTTP/1.1\r\n")

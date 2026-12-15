@@ -764,5 +764,12 @@ class ProxyProtocolUnitTest {
         assertFalse(LocalProbeEvaluator.isConnectionResetThrowable(java.net.SocketException("Socket closed")))
         assertFalse(LocalProbeEvaluator.isConnectionResetThrowable(java.net.SocketTimeoutException("connect timed out")))
         assertFalse(LocalProbeEvaluator.isConnectionResetThrowable(java.net.ConnectException("Connection refused")))
+
+        // Probe ignores Connection reset after TCP connect succeeded (defers failover to live traffic)
+        assertTrue(LocalProbeEvaluator.shouldIgnoreProbeException(tcpConnected = true, java.net.SocketException("Connection reset")))
+        assertTrue(LocalProbeEvaluator.shouldIgnoreProbeException(tcpConnected = true, java.io.EOFException("Unexpected EOF")))
+        assertFalse(LocalProbeEvaluator.shouldIgnoreProbeException(tcpConnected = false, java.net.SocketException("Connection reset")))
+        assertFalse(LocalProbeEvaluator.shouldIgnoreProbeException(tcpConnected = true, java.net.SocketTimeoutException("Read timed out")))
+        assertFalse(LocalProbeEvaluator.shouldIgnoreProbeException(tcpConnected = true, java.net.ConnectException("Connection refused")))
     }
 }
