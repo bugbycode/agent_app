@@ -18,7 +18,9 @@ interface ProxyStream : Closeable {
     fun read(buffer: ByteArray): Int
     suspend fun readSuspending(buffer: ByteArray): Int = read(buffer)
     fun write(data: ByteArray)
+    suspend fun writeSuspending(data: ByteArray) = write(data)
     fun setReadTimeoutMs(timeoutMs: Int)
+    fun shutdownOutput() {}
 }
 
 class SocketProxyStream(private val socket: Socket) : ProxyStream {
@@ -36,6 +38,14 @@ class SocketProxyStream(private val socket: Socket) : ProxyStream {
 
     override fun setReadTimeoutMs(timeoutMs: Int) {
         socket.soTimeout = timeoutMs
+    }
+
+    override fun shutdownOutput() {
+        runCatching {
+            if (!socket.isClosed && !socket.isOutputShutdown) {
+                socket.shutdownOutput()
+            }
+        }
     }
 
     override fun close() {

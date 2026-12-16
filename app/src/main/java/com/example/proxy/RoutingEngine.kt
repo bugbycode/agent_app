@@ -362,7 +362,32 @@ object DnsPacketParser {
         return if (ips.isNotEmpty()) domain to ips else null
     }
 
+    fun truncateForUdp(dnsPayload: ByteArray, maxBytes: Int): ByteArray? {
+        if (dnsPayload.size <= maxBytes) return dnsPayload
+        if (dnsPayload.size < 12 || maxBytes < 12) return null
+
+        val qdCount = ((dnsPayload[4].toInt() and 0xFF) shl 8) or (dnsPayload[5].toInt() and 0xFF)
+        var offset = 12
+        for (q in 0 until qdCount) {
+            val nameRes = readDnsName(dnsPayload, offset) ?: return null
+            offset = nameRes.second + 4
+            if (offset > dnsPayload.size || offset > maxBytes) return null
+        }
+
+        return dnsPayload.copyOfRange(0, offset).also { truncated ->
+            // Set TC (Truncated) bit (0x02) in flags byte 2 and zero AN/NS/AR counts
+            truncated[2] = (truncated[2].toInt() or 0x02).toByte()
+            truncated[6] = 0
+            truncated[7] = 0
+            truncated[8] = 0
+            truncated[9] = 0
+            truncated[10] = 0
+            truncated[11] = 0
+        }
+    }
+
     private fun readDnsName(buf: ByteArray, startOffset: Int): Pair<String, Int>? {
+        if (startOffset < 0 || startOffset >= buf.size) return null
         val sb = StringBuilder()
         var pos = startOffset
         var nextOffsetAfterName = -1
@@ -381,6 +406,9 @@ object DnsPacketParser {
                 if (pointer >= buf.size || ++jumps > 16) return null
                 pos = pointer
                 continue
+            }
+            if ((len and 0xC0) != 0) {
+                return null
             }
             pos += 1
             if (pos + len > buf.size) return null

@@ -17,6 +17,10 @@ import com.example.proxy.ProxyTunnelManager
 import com.example.proxy.RoutingRuleMatcher
 import com.example.proxy.Socks5TunnelClient
 import com.example.vpn.packet.IpPacketCodec
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -25,6 +29,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
+import java.io.IOException
 
 class ProxyProtocolUnitTest {
 
@@ -993,5 +998,137 @@ class ProxyProtocolUnitTest {
 
         com.example.proxy.ProxyTelemetryBus.retainTunnelStates(emptySet())
     }
+
+    @Test
+    fun `dns packet parser truncates oversized responses with TC flag and ignores reserved label bits`() {
+        val headerAndQuestion = byteArrayOf(
+            0x22, 0x11, // ID
+            0x81.toByte(), 0x80.toByte(), // Response, NOERROR
+            0x00, 0x01, // QDCOUNT = 1
+            0x00, 0x02, // ANCOUNT = 2
+            0x00, 0x01, // NSCOUNT = 1
+            0x00, 0x01, // ARCOUNT = 1
+            // QNAME: brunhild.challenges.cloudflare.com
+            8, 'b'.code.toByte(), 'r'.code.toByte(), 'u'.code.toByte(), 'n'.code.toByte(),
+            'h'.code.toByte(), 'i'.code.toByte(), 'l'.code.toByte(), 'd'.code.toByte(),
+            10, 'c'.code.toByte(), 'h'.code.toByte(), 'a'.code.toByte(), 'l'.code.toByte(),
+            'l'.code.toByte(), 'e'.code.toByte(), 'n'.code.toByte(), 'g'.code.toByte(),
+            'e'.code.toByte(), 's'.code.toByte(),
+            10, 'c'.code.toByte(), 'l'.code.toByte(), 'o'.code.toByte(), 'u'.code.toByte(),
+            'd'.code.toByte(), 'f'.code.toByte(), 'l'.code.toByte(), 'a'.code.toByte(),
+            'r'.code.toByte(), 'e'.code.toByte(),
+            3, 'c'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte(),
+            0,
+            0x00, 65, // QTYPE = HTTPS (65)
+            0x00, 0x01 // QCLASS = IN
+        )
+        val oversized = headerAndQuestion + ByteArray(1600) { 0x41 }
+
+        val truncated = DnsPacketParser.truncateForUdp(oversized, maxBytes = 1472)
+        assertNotNull(truncated)
+        requireNotNull(truncated)
+        assertEquals(headerAndQuestion.size, truncated.size)
+        assertTrue((truncated[2].toInt() and 0x02) != 0) // TC bit set
+        assertEquals(0, truncated[6].toInt())
+        assertEquals(0, truncated[7].toInt())
+        assertEquals(0, truncated[8].toInt())
+        assertEquals(0, truncated[9].toInt())
+        assertEquals(0, truncated[10].toInt())
+        assertEquals(0, truncated[11].toInt())
+        assertEquals("brunhild.challenges.cloudflare.com", DnsPacketParser.extractQueryDomain(truncated))
+
+        // Reserved label type bits (0x40 / 0x80) must safely return null instead of corrupting
+        val invalidLabel = byteArrayOf(
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x41, 'a'.code.toByte(), 0x00, 0x00, 0x01, 0x00, 0x01
+        )
+        assertNull(DnsPacketParser.extractQueryDomain(invalidLabel))
+    }
+
+    @Test
+    fun `cloudflare challenge subdomain resolves root domain and inherits proxy rule cleanly`() {
+        assertEquals("cloudflare.com", RoutingRuleMatcher.extractRootDomain("brunhild.challenges.cloudflare.com"))
+        assertEquals("cloudflare.com", RoutingRuleMatcher.extractRootDomain("challenges.cloudflare.com"))
+        val rules = listOf(
+            RoutingRule(
+                id = "cf1",
+                pattern = "challenges.cloudflare.com:443",
+                action = RoutingRuleAction.PROXY,
+                autoDetected = false
+            )
+        )
+        assertEquals(
+            RoutingRuleAction.PROXY,
+            RoutingRuleMatcher.evaluate(
+                domain = "brunhild.challenges.cloudflare.com",
+                ipInt = IpPacketCodec.ipStringToInt("104.16.123.96"),
+                rules = rules,
+                defaultMode = DefaultRoutingMode.AUTO_PROBE_LOCAL_FIRST,
+                legacyBypassLan = false,
+                port = 443
+            )
+        )
+    }
+
+    @Test
+    fun `mux proxy stream returns immediately after token registration and suspends io until CONNECTION_SUCCESS or throws IOException on error`() = runBlocking {
+        val deferred = CompletableDeferred<Boolean>()
+        val written = mutableListOf<ByteArray>()
+        val stream = MtlsMuxTunnelClient.MuxProxyStream(
+            token = "0123456789abcdef0123456789abcdef",
+            targetDesc = "example.com:443",
+            connectDeferred = deferred,
+            onWrite = { data ->
+                written.add(data)
+                true
+            },
+            onClose = {}
+        )
+
+        // Stream is usable immediately (for instant SYN-ACK) before CONNECTION_SUCCESS arrives
+        val writeJob = async {
+            stream.writeSuspending("hello".toByteArray())
+        }
+        val readJob = async {
+            val buf = ByteArray(16)
+            val n = stream.readSuspending(buf)
+            String(buf, 0, n)
+        }
+        delay(30)
+        assertFalse(writeJob.isCompleted)
+        assertFalse(readJob.isCompleted)
+        assertTrue(written.isEmpty())
+
+        // CONNECTION_SUCCESS arrives -> write & read resume cleanly
+        stream.markConnectedInternal()
+        deferred.complete(true)
+        stream.deliverUpstreamData("world".toByteArray())
+
+        writeJob.await()
+        assertEquals(1, written.size)
+        assertEquals("hello", String(written[0]))
+        assertEquals("world", readJob.await())
+        stream.close()
+
+        // CONNECTION_ERROR before CONNECTION_SUCCESS must throw IOException (not CancellationException)
+        val failDeferred = CompletableDeferred<Boolean>()
+        val failedStream = MtlsMuxTunnelClient.MuxProxyStream(
+            token = "fedcba9876543210fedcba9876543210",
+            targetDesc = "blocked.example.com:443",
+            connectDeferred = failDeferred,
+            onWrite = { true },
+            onClose = {}
+        )
+        failedStream.markConnectFailedInternal("服务端拒绝目标建连 (blocked.example.com:443)")
+        var caughtIo: IOException? = null
+        try {
+            failedStream.readSuspending(ByteArray(16))
+        } catch (e: IOException) {
+            caughtIo = e
+        }
+        assertNotNull(caughtIo)
+        assertTrue(caughtIo!!.message!!.contains("服务端拒绝目标建连"))
+    }
 }
+
 

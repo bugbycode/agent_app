@@ -297,15 +297,15 @@ class ProxyVpnService : VpnService() {
         }
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                engine.updateLocalDnsServers(resolveUnderlyingIpv4DnsServers())
+                runCatching { engine.updateLocalDnsServers(resolveUnderlyingIpv4DnsServers()) }
             }
 
             override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-                engine.updateLocalDnsServers(resolveUnderlyingIpv4DnsServers())
+                runCatching { engine.updateLocalDnsServers(resolveUnderlyingIpv4DnsServers()) }
             }
 
             override fun onLost(network: Network) {
-                engine.updateLocalDnsServers(resolveUnderlyingIpv4DnsServers())
+                runCatching { engine.updateLocalDnsServers(resolveUnderlyingIpv4DnsServers()) }
             }
         }
         networkCallback = callback
@@ -371,13 +371,17 @@ class ProxyVpnService : VpnService() {
         private const val NOTIFICATION_ID = 1001
 
         fun start(context: Context) {
-            val intent = Intent(context, ProxyVpnService::class.java).apply { action = ACTION_START }
-            ContextCompat.startForegroundService(context, intent)
+            runCatching {
+                val intent = Intent(context, ProxyVpnService::class.java).apply { action = ACTION_START }
+                ContextCompat.startForegroundService(context, intent)
+            }
         }
 
         fun stop(context: Context) {
-            val intent = Intent(context, ProxyVpnService::class.java).apply { action = ACTION_STOP }
-            context.startService(intent)
+            runCatching {
+                val intent = Intent(context, ProxyVpnService::class.java).apply { action = ACTION_STOP }
+                context.startService(intent)
+            }
         }
     }
 }

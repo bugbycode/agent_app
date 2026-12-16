@@ -33,6 +33,8 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import java.io.EOFException
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -45,8 +47,12 @@ import java.net.InetSocketAddress
 import java.net.NoRouteToHostException
 import java.net.Socket
 import java.net.SocketTimeoutException
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -87,17 +93,45 @@ class TunPacketEngine(
         }
     }
 
+    private val tunMtu: Int = settings.mtu.coerceIn(1280, 1500)
+    private val socketThreadSeq = AtomicInteger(0)
+
     private val tunIoExecutor = Executors.newFixedThreadPool(2) { r ->
-        Thread(r, "NetRelay-TunIO").apply { isDaemon = true }
+        Thread(r, "NetRelay-TunIO").apply {
+            isDaemon = true
+            uncaughtExceptionHandler = Thread.UncaughtExceptionHandler { _, t ->
+                if (t !is CancellationException && running.get()) {
+                    ProxyTelemetryBus.log(LogLevel.ERROR, "ENGINE", "TUN IO 线程异常: ${t.message}")
+                }
+            }
+        }
     }
     private val tunIoDispatcher = tunIoExecutor.asCoroutineDispatcher()
 
-    private val blockingSocketExecutor = Executors.newCachedThreadPool { r ->
-        Thread(r, "NetRelay-SocketIO").apply { isDaemon = true }
+    private val blockingSocketExecutor = ThreadPoolExecutor(
+        8,
+        96,
+        30L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(4096),
+        { r ->
+            Thread(r, "NetRelay-SocketIO-${socketThreadSeq.incrementAndGet()}").apply {
+                isDaemon = true
+                uncaughtExceptionHandler = Thread.UncaughtExceptionHandler { _, t ->
+                    if (t !is CancellationException && running.get()) {
+                        ProxyTelemetryBus.log(LogLevel.ERROR, "ENGINE", "Socket IO 线程异常: ${t.message}")
+                    }
+                }
+            }
+        }
+    ).apply {
+        allowCoreThreadTimeOut(true)
     }
     private val blockingSocketDispatcher = blockingSocketExecutor.asCoroutineDispatcher()
 
     private val engineScope = CoroutineScope(SupervisorJob() + blockingSocketDispatcher + engineExceptionHandler)
+    private val dnsSemaphore = Semaphore(MAX_CONCURRENT_DNS_QUERIES)
+    private val pendingDnsQueries = AtomicInteger(0)
     private val ownsProxyClient: Boolean = sharedProxyClient == null
     private val proxyClient: ProxyTunnelClient = sharedProxyClient ?: ProxyClientFactory.create(profile)
     private val running = AtomicBoolean(false)
@@ -312,11 +346,32 @@ class TunPacketEngine(
             try {
                 for (packet in tunWriteChannel) {
                     if (!running.get()) break
-                    outputStream.write(packet)
+                    if (packet.isEmpty() || packet.size > tunMtu) {
+                        continue
+                    }
+                    try {
+                        outputStream.write(packet)
+                    } catch (t: Throwable) {
+                        if (!running.get()) break
+                        val msg = t.message.orEmpty()
+                        if (msg.contains("EBADF", ignoreCase = true) ||
+                            msg.contains("Bad file descriptor", ignoreCase = true) ||
+                            msg.contains("closed", ignoreCase = true)
+                        ) {
+                            break
+                        }
+                        ProxyTelemetryBus.log(
+                            LogLevel.WARN,
+                            "TUN-OUT",
+                            "写入 TUN 数据包异常已跳过 (len=${packet.size}): $msg"
+                        )
+                    }
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (t: Throwable) {
                 if (running.get()) {
-                    ProxyTelemetryBus.log(LogLevel.ERROR, "TUN-OUT", "写入 TUN 失败: ${t.message}")
+                    ProxyTelemetryBus.log(LogLevel.ERROR, "TUN-OUT", "写入 TUN 通道异常: ${t.message}")
                 }
             }
         }
@@ -340,8 +395,9 @@ class TunPacketEngine(
                     val cutoff = System.currentTimeMillis() - SESSION_IDLE_TIMEOUT_MS
                     for ((key, session) in tcpSessions) {
                         if (session.lastActiveMs.get() < cutoff || session.isClosed.get()) {
-                            tcpSessions.remove(key)
-                            session.close("会话空闲超时关闭 (300s)", isError = false)
+                            if (tcpSessions.remove(key, session)) {
+                                session.close("会话空闲超时关闭 (300s)", isError = false)
+                            }
                         }
                     }
                 }
@@ -352,7 +408,7 @@ class TunPacketEngine(
         }
 
         engineScope.launch(tunIoDispatcher) {
-            val buffer = ByteArray(maxOf(currentSettings.mtu + 256, 32768))
+            val buffer = ByteArray(maxOf(tunMtu + 256, 32768))
             try {
                 while (isActive && running.get()) {
                     val length = inputStream.read(buffer)
@@ -468,6 +524,10 @@ class TunPacketEngine(
                 sendRst(ip.dstIp, ip.srcIp, tcp.dstPort, tcp.srcPort, 0L, (tcp.seqNum + 1L) and 0xFFFFFFFFL)
                 return
             }
+            if (tcpSessions.size >= MAX_ACTIVE_TCP_SESSIONS) {
+                sendRst(ip.dstIp, ip.srcIp, tcp.dstPort, tcp.srcPort, 0L, (tcp.seqNum + 1L) and 0xFFFFFFFFL)
+                return
+            }
             if (firstTcpLogged.compareAndSet(false, true)) {
                 val dstHost = IpPacketCodec.ipIntToString(ip.dstIp)
                 ProxyTelemetryBus.log(LogLevel.INFO, "TUN", "已捕获设备 TCP 流量 -> $dstHost:${tcp.dstPort}")
@@ -496,10 +556,20 @@ class TunPacketEngine(
                 val dnsHost = IpPacketCodec.ipIntToString(ip.dstIp)
                 ProxyTelemetryBus.log(LogLevel.INFO, "TUN", "已捕获 DNS 查询 -> $dnsHost:53")
             }
+            if (pendingDnsQueries.incrementAndGet() > MAX_PENDING_DNS_QUERIES) {
+                pendingDnsQueries.decrementAndGet()
+                return
+            }
             ProxyTelemetryBus.onDnsQueryHandled()
             ProxyTelemetryBus.addBytesUp(udp.payload.size.toLong())
             engineScope.launch {
-                handleDnsQuery(ip.srcIp, ip.dstIp, udp.srcPort, udp.dstPort, udp.payload)
+                try {
+                    dnsSemaphore.withPermit {
+                        handleDnsQuery(ip.srcIp, ip.dstIp, udp.srcPort, udp.dstPort, udp.payload)
+                    }
+                } finally {
+                    pendingDnsQueries.decrementAndGet()
+                }
             }
         } else if (udp.dstPort == 443 && firstQuicLogged.compareAndSet(false, true)) {
             ProxyTelemetryBus.log(LogLevel.INFO, "TUN", "已拦截 UDP:443 (QUIC) 流量，引导应用回落 HTTPS/TCP 分流")
@@ -559,7 +629,7 @@ class TunPacketEngine(
                     "DNS",
                     "$fallbackReason (${queryDomain ?: targetDnsIp}) -> 回落远程代理DNS ($proxyDnsIp)"
                 )
-                runCatching { queryDnsOverProxyTcp(proxyDnsIp, dnsPayload) }.getOrNull() ?: localResponse
+                suspendRunCatching { queryDnsOverProxyTcp(proxyDnsIp, dnsPayload) }.getOrNull() ?: localResponse
             }
 
             if (responseBytes != null && responseBytes.isNotEmpty()) {
@@ -576,16 +646,24 @@ class TunPacketEngine(
                         "解析 $queryDomain -> $ipsSummary ($dnsSource)"
                     )
                 }
-                ProxyTelemetryBus.addBytesDown(responseBytes.size.toLong())
-                val responsePacket = IpPacketCodec.buildUdpPacket(
-                    srcIp = dstIp,
-                    dstIp = srcIp,
-                    srcPort = dstPort,
-                    dstPort = srcPort,
-                    payload = responseBytes,
-                    ipId = nextIpId()
-                )
-                sendToTun(responsePacket)
+                val maxUdpPayload = (tunMtu - 28).coerceAtLeast(512)
+                val finalDnsBytes = if (responseBytes.size > maxUdpPayload) {
+                    DnsPacketParser.truncateForUdp(responseBytes, maxUdpPayload)
+                } else {
+                    responseBytes
+                }
+                if (finalDnsBytes != null && finalDnsBytes.isNotEmpty()) {
+                    ProxyTelemetryBus.addBytesDown(finalDnsBytes.size.toLong())
+                    val responsePacket = IpPacketCodec.buildUdpPacket(
+                        srcIp = dstIp,
+                        dstIp = srcIp,
+                        srcPort = dstPort,
+                        dstPort = srcPort,
+                        payload = finalDnsBytes,
+                        ipId = nextIpId()
+                    )
+                    sendToTun(responsePacket)
+                }
             } else if (queryDomain != null) {
                 ProxyTelemetryBus.log(
                     LogLevel.WARN,
@@ -593,6 +671,8 @@ class TunPacketEngine(
                     "解析 $queryDomain 失败: 本地与远程DNS均未返回有效响应"
                 )
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             ProxyTelemetryBus.log(
                 LogLevel.WARN,
@@ -1012,7 +1092,7 @@ class TunPacketEngine(
             )
 
             // Step 2: Port unreachable -> try remote proxy server (prefer domain name so server resolves cleanly)
-            val remoteAttempt = runCatching {
+            val remoteAttempt = suspendRunCatching {
                 proxyClient.openStream(
                     targetHost = targetLabel,
                     targetPort = dstPort,
@@ -1183,7 +1263,7 @@ class TunPacketEngine(
         probeCache.remove(cacheKey)
         val failReason = describeProbeException(localErr)
         onUsingProxyNodeChanged(true)
-        val remoteAttempt = runCatching {
+        val remoteAttempt = suspendRunCatching {
             proxyClient.openStream(
                 targetHost = targetLabel,
                 targetPort = dstPort,
@@ -1271,7 +1351,7 @@ class TunPacketEngine(
                     val cacheKey = "$targetLabel:$dstPort"
                     probeCache.remove(cacheKey)
                     onUsingProxyNodeChanged(true)
-                    val remoteAttempt = runCatching {
+                    val remoteAttempt = suspendRunCatching {
                         proxyClient.openStream(
                             targetHost = targetLabel,
                             targetPort = dstPort,
@@ -1315,7 +1395,7 @@ class TunPacketEngine(
                 onUsingProxyNodeChanged(true)
                 val cacheKey = "$targetLabel:$dstPort"
                 val alreadyVerified = probeCache[cacheKey] == ProbeDecision.REMOTE_PROXY
-                val stream = runCatching {
+                val stream = suspendRunCatching {
                     proxyClient.openStream(
                         targetHost = targetLabel,
                         targetPort = dstPort,
@@ -1371,7 +1451,7 @@ class TunPacketEngine(
             frame[0] = ((query.size ushr 8) and 0xFF).toByte()
             frame[1] = (query.size and 0xFF).toByte()
             System.arraycopy(query, 0, frame, 2, query.size)
-            s.write(frame)
+            s.writeSuspending(frame)
 
             val lenBytes = readExactFromStream(s, 2)
             val respLen = ((lenBytes[0].toInt() and 0xFF) shl 8) or (lenBytes[1].toInt() and 0xFF)
@@ -1431,15 +1511,25 @@ class TunPacketEngine(
 
     private fun nextIpId(): Int = ipIdGenerator.getAndIncrement() and 0xFFFF
 
+    private inline fun <T> suspendRunCatching(block: () -> T): Result<T> {
+        return try {
+            Result.success(block())
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
     private fun formatByteCount(bytes: Long): String = when {
         bytes < 1024L -> "${bytes}B"
-        bytes < 1024L * 1024L -> String.format("%.1fKB", bytes / 1024.0)
-        else -> String.format("%.2fMB", bytes / (1024.0 * 1024.0))
+        bytes < 1024L * 1024L -> String.format(Locale.US, "%.1fKB", bytes / 1024.0)
+        else -> String.format(Locale.US, "%.2fMB", bytes / (1024.0 * 1024.0))
     }
 
     private fun formatElapsedMs(ms: Long): String = when {
         ms < 1000L -> "${ms}ms"
-        ms < 60_000L -> String.format("%.2fs", ms / 1000.0)
+        ms < 60_000L -> String.format(Locale.US, "%.2fs", ms / 1000.0)
         else -> "${ms / 60_000L}m${(ms % 60_000L) / 1000L}s"
     }
 
@@ -1472,7 +1562,7 @@ class TunPacketEngine(
         private var upstreamStream: ProxyStream? = null
         private var sessionJob: Job? = null
 
-        private val maxSegmentPayload = (currentSettings.mtu - 40).coerceIn(512, 1380)
+        private val maxSegmentPayload = (tunMtu - 40).coerceIn(512, 1380)
 
         fun start() {
             ProxyTelemetryBus.onTcpSessionOpened()
@@ -1572,7 +1662,7 @@ class TunPacketEngine(
                                                 initialClientChunks.clear()
                                             }
                                         }
-                                        activeStream.write(chunk)
+                                        activeStream.writeSuspending(chunk)
                                         clientBytesSent.addAndGet(chunk.size.toLong())
                                         if (!firstClientWriteSignal.isCompleted) {
                                             val isTlsClientHello = chunk.size >= 3 &&
@@ -1583,6 +1673,9 @@ class TunPacketEngine(
                                         sessionBytesUp.addAndGet(chunk.size.toLong())
                                         ProxyTelemetryBus.addBytesUp(chunk.size.toLong())
                                         lastActiveMs.set(System.currentTimeMillis())
+                                    }
+                                    if (appSentFin.get() && !isClosed.get()) {
+                                        activeStream.shutdownOutput()
                                     }
                                 } catch (ce: CancellationException) {
                                     throw ce
@@ -1667,7 +1760,11 @@ class TunPacketEngine(
 
                             readerJob.join()
                             watchdogJob?.cancel()
+                            if (allowFailover && upstreamBytesRead.get() == 0L && !isClosed.get()) {
+                                runCatching { activeStream.close() }
+                            }
                             writerJob.cancel()
+                            writerJob.join()
                         }
 
                         val failure = writeFailure.get() ?: readFailure.get()
@@ -1700,7 +1797,7 @@ class TunPacketEngine(
                             probeCache.remove(routed.cacheKey)
                             usesProxyNode.set(true)
 
-                            val remoteAttempt = runCatching {
+                            val remoteAttempt = suspendRunCatching {
                                 proxyClient.openStream(
                                     targetHost = routed.targetLabel,
                                     targetPort = key.dstPort,
@@ -1723,7 +1820,7 @@ class TunPacketEngine(
 
                                     val replayAttempt = runCatching {
                                         for (chunk in initialClientChunks) {
-                                            remoteStream.write(chunk)
+                                            remoteStream.writeSuspending(chunk)
                                         }
                                     }
                                     if (replayAttempt.isFailure) {
@@ -1855,7 +1952,7 @@ class TunPacketEngine(
                         )
                     }
                 } finally {
-                    tcpSessions.remove(key)
+                    tcpSessions.remove(key, this@TcpFlowSession)
                     close(disconnectReason, isError = disconnectError)
                 }
             }
@@ -1865,33 +1962,51 @@ class TunPacketEngine(
             if (isClosed.get()) return
             lastActiveMs.set(System.currentTimeMillis())
 
-            if (tcp.hasFin) {
-                appSentFin.set(true)
-                val expectedAfterFin = (clientNextSeq.get() + 1L) and 0xFFFFFFFFL
-                clientNextSeq.set(expectedAfterFin)
-                if (established.get()) {
-                    sendAck()
+            if (tcp.hasSyn && !tcp.hasAck) return
+
+            if (!established.get()) {
+                if (tcp.hasFin) {
+                    appSentFin.set(true)
+                    val expectedAfterFin = (clientNextSeq.get() + 1L) and 0xFFFFFFFFL
+                    clientNextSeq.set(expectedAfterFin)
+                    tcpSessions.remove(key, this)
+                    close("客户端建连期间取消 (App FIN)", isError = false)
                 }
-                tcpSessions.remove(key)
-                val finReason = if (established.get()) "客户端主动断开 (App FIN)" else "客户端建连期间取消 (App FIN)"
-                close(finReason, isError = false)
                 return
             }
 
-            if (tcp.hasSyn && !tcp.hasAck) return
-            if (!established.get()) return
-
-            val expectedSeq = clientNextSeq.get()
+            var expectedSeq = clientNextSeq.get()
+            var needsAck = false
             if (tcp.payload.isNotEmpty()) {
                 if (tcp.seqNum == expectedSeq) {
                     if (outboundToProxy.trySend(tcp.payload).isSuccess) {
-                        val newExpected = (expectedSeq + tcp.payload.size.toLong()) and 0xFFFFFFFFL
-                        clientNextSeq.set(newExpected)
-                        sendAck()
+                        expectedSeq = (expectedSeq + tcp.payload.size.toLong()) and 0xFFFFFFFFL
+                        clientNextSeq.set(expectedSeq)
+                        needsAck = true
                     }
                 } else {
-                    sendAck()
+                    needsAck = true
                 }
+            }
+
+            if (tcp.hasFin) {
+                appSentFin.set(true)
+                val finSeq = (clientNextSeq.get() + 1L) and 0xFFFFFFFFL
+                clientNextSeq.set(finSeq)
+                sendAck()
+                outboundToProxy.close()
+                tcpSessions.remove(key, this)
+                engineScope.launch {
+                    delay(FIN_DRAIN_GRACE_MS)
+                    if (!isClosed.get()) {
+                        close("客户端主动断开 (App FIN)", isError = false)
+                    }
+                }
+                return
+            }
+
+            if (needsAck) {
+                sendAck()
             }
         }
 
@@ -1956,6 +2071,10 @@ class TunPacketEngine(
 
     companion object {
         private const val SESSION_IDLE_TIMEOUT_MS = 300_000L
+        private const val FIN_DRAIN_GRACE_MS = 1_200L
+        private const val MAX_ACTIVE_TCP_SESSIONS = 256
+        private const val MAX_CONCURRENT_DNS_QUERIES = 16
+        private const val MAX_PENDING_DNS_QUERIES = 64
         private const val LOCAL_PROBE_TIMEOUT_MS = 1_800
         private const val LOCAL_CONNECT_TIMEOUT_MS = 5_000
         private const val LOCAL_TLS_FIRST_RESPONSE_TIMEOUT_MS = 2_500L

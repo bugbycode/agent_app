@@ -360,35 +360,9 @@ class MtlsMuxTunnelClient(
             "[${profile.name}] 发送 CONNECTION -> $targetDesc (${token.take(8)})"
         )
 
-        try {
-            val connected = withTimeout(TARGET_CONNECT_TIMEOUT_MS) {
-                connectDeferred.await()
-            }
-            if (!connected) {
-                active.removeStream(token, sendClose = false)
-                val tunnelReason = stream.peekBrokenReason()
-                if (tunnelReason != null) {
-                    throw IOException("服务端隧道已关闭重连: $tunnelReason")
-                }
-                val connectErr = stream.peekConnectFailureReason()
-                throw IOException(connectErr ?: "服务端返回 CONNECTION_ERROR ($targetDesc)")
-            }
-            stream.markConnectedInternal()
-            stream
-        } catch (timeout: TimeoutCancellationException) {
-            active.removeStream(token, sendClose = true)
-            throw SocketTimeoutException("等待服务端连接目标超时 ($targetDesc)")
-        } catch (ce: CancellationException) {
-            active.removeStream(token, sendClose = true)
-            val tunnelReason = stream.peekBrokenReason()
-            if (tunnelReason != null) {
-                throw IOException("服务端隧道已关闭重连: $tunnelReason", ce)
-            }
-            throw ce
-        } catch (t: Throwable) {
-            active.removeStream(token, sendClose = false)
-            throw t
-        }
+        // Return immediately after sending CONNECTION & registering token so TUN can send SYN-ACK
+        // promptly; read/write calls suspend on connectDeferred until CONNECTION_SUCCESS arrives.
+        stream
     }
 
     override suspend fun testServerHandshake(timeoutMs: Int): Result<Long> = withContext(Dispatchers.IO) {
@@ -669,9 +643,8 @@ class MtlsMuxTunnelClient(
                                     "mTLS-RX",
                                     "[${profile.name}] 服务端拒绝目标建连 -> $target (${frame.token.take(8)})"
                                 )
-                                activeStreams.remove(frame.token)?.markConnectFailedInternal(
-                                    "服务端拒绝目标建连 ($target)"
-                                )
+                                val errMsg = "服务端拒绝目标建连 ($target)"
+                                activeStreams.remove(frame.token)?.markConnectFailedInternal(errMsg)
                                 pendingConnects.remove(frame.token)?.complete(false)
                             }
                             FrameType.TRANSFER_DATA -> {
@@ -689,9 +662,8 @@ class MtlsMuxTunnelClient(
                                     "mTLS-RX",
                                     "[${profile.name}] 收到服务端 CLOSE_CONNECTION -> $target (${frame.token.take(8)})"
                                 )
-                                activeStreams.remove(frame.token)?.markConnectFailedInternal(
-                                    "服务端主动关闭目标连接 ($target)"
-                                )
+                                val closeMsg = "服务端主动关闭目标连接 ($target)"
+                                activeStreams.remove(frame.token)?.markConnectFailedInternal(closeMsg)
                                 pendingConnects.remove(frame.token)?.complete(false)
                             }
                             FrameType.CONNECTION -> Unit
@@ -759,7 +731,7 @@ class MtlsMuxTunnelClient(
         }
     }
 
-    private class MuxProxyStream(
+    internal class MuxProxyStream(
         private val token: String,
         private val targetDesc: String,
         private val connectDeferred: CompletableDeferred<Boolean>,
@@ -767,7 +739,7 @@ class MtlsMuxTunnelClient(
         private val onClose: () -> Unit
     ) : ProxyStream {
 
-        private val inboundChunks = Channel<ByteArray>(capacity = 512)
+        private val inboundChunks = Channel<ByteArray>(capacity = 2048)
         private val closed = AtomicBoolean(false)
         private val connectedConfirmed = AtomicBoolean(false)
         private var currentChunk: ByteArray? = null
@@ -805,42 +777,82 @@ class MtlsMuxTunnelClient(
 
         fun markConnectFailedInternal(reason: String) {
             connectFailureReason = reason
+            connectDeferred.complete(false)
             markClosedInternal()
         }
 
         fun markBrokenByTunnelInternal(reason: String) {
             brokenReason = reason
+            connectDeferred.complete(false)
             markClosedInternal()
+        }
+
+        private fun effectiveConnectTimeoutMs(timeoutMs: Int): Long {
+            return if (timeoutMs > 0) {
+                minOf(timeoutMs.toLong(), TARGET_CONNECT_TIMEOUT_MS)
+            } else {
+                TARGET_CONNECT_TIMEOUT_MS
+            }
         }
 
         private fun awaitConnected(timeoutMs: Int) {
             brokenReason?.let { throw IOException("服务端隧道已关闭重连: $it") }
+            connectFailureReason?.let { throw IOException(it) }
             if (connectedConfirmed.get()) return
             if (closed.get() && !connectDeferred.isCompleted) {
                 throw IOException("Mux stream $token is closed")
             }
 
+            val waitMs = effectiveConnectTimeoutMs(timeoutMs)
             val ok = try {
                 runBlocking {
-                    if (timeoutMs > 0) {
-                        withTimeout(timeoutMs.toLong()) {
-                            connectDeferred.await()
-                        }
-                    } else {
+                    withTimeout(waitMs) {
                         connectDeferred.await()
                     }
                 }
             } catch (_: TimeoutCancellationException) {
+                close()
                 throw SocketTimeoutException("等待服务端建连响应超时 ($targetDesc)")
             } catch (ce: CancellationException) {
                 brokenReason?.let { throw IOException("服务端隧道已关闭重连: $it", ce) }
+                connectFailureReason?.let { throw IOException(it, ce) }
                 if (connectedConfirmed.get()) return
                 throw IOException("Mux stream $token is closed", ce)
             }
 
             if (!ok) {
                 brokenReason?.let { throw IOException("服务端隧道已关闭重连: $it") }
-                throw IOException("服务端返回 CONNECTION_ERROR ($targetDesc)")
+                throw IOException(connectFailureReason ?: "服务端返回 CONNECTION_ERROR ($targetDesc)")
+            }
+            connectedConfirmed.set(true)
+        }
+
+        private suspend fun awaitConnectedSuspending(timeoutMs: Int) {
+            brokenReason?.let { throw IOException("服务端隧道已关闭重连: $it") }
+            connectFailureReason?.let { throw IOException(it) }
+            if (connectedConfirmed.get()) return
+            if (closed.get() && !connectDeferred.isCompleted) {
+                throw IOException("Mux stream $token is closed")
+            }
+
+            val waitMs = effectiveConnectTimeoutMs(timeoutMs)
+            val ok = try {
+                withTimeout(waitMs) {
+                    connectDeferred.await()
+                }
+            } catch (_: TimeoutCancellationException) {
+                close()
+                throw SocketTimeoutException("等待服务端建连响应超时 ($targetDesc)")
+            } catch (ce: CancellationException) {
+                brokenReason?.let { throw IOException("服务端隧道已关闭重连: $it", ce) }
+                connectFailureReason?.let { throw IOException(it, ce) }
+                if (connectedConfirmed.get()) return
+                throw ce
+            }
+
+            if (!ok) {
+                brokenReason?.let { throw IOException("服务端隧道已关闭重连: $it") }
+                throw IOException(connectFailureReason ?: "服务端返回 CONNECTION_ERROR ($targetDesc)")
             }
             connectedConfirmed.set(true)
         }
@@ -886,7 +898,7 @@ class MtlsMuxTunnelClient(
 
         override suspend fun readSuspending(buffer: ByteArray): Int {
             if (!connectedConfirmed.get()) {
-                awaitConnected(readTimeoutMs)
+                awaitConnectedSuspending(readTimeoutMs)
             }
             while (true) {
                 val active = currentChunk
@@ -928,10 +940,30 @@ class MtlsMuxTunnelClient(
 
         override fun write(data: ByteArray) {
             brokenReason?.let { throw IOException("服务端隧道已关闭重连: $it") }
+            connectFailureReason?.let { throw IOException(it) }
             if (closed.get()) throw IOException("Mux stream $token is closed")
             if (data.isEmpty()) return
-            awaitConnected(readTimeoutMs)
+            if (!connectedConfirmed.get()) {
+                awaitConnected(readTimeoutMs)
+            }
             brokenReason?.let { throw IOException("服务端隧道已关闭重连: $it") }
+            connectFailureReason?.let { throw IOException(it) }
+            if (closed.get()) throw IOException("Mux stream $token is closed")
+            if (!onWrite(data)) {
+                throw IOException("Failed to enqueue TRANSFER_DATA for stream $token")
+            }
+        }
+
+        override suspend fun writeSuspending(data: ByteArray) {
+            brokenReason?.let { throw IOException("服务端隧道已关闭重连: $it") }
+            connectFailureReason?.let { throw IOException(it) }
+            if (closed.get()) throw IOException("Mux stream $token is closed")
+            if (data.isEmpty()) return
+            if (!connectedConfirmed.get()) {
+                awaitConnectedSuspending(readTimeoutMs)
+            }
+            brokenReason?.let { throw IOException("服务端隧道已关闭重连: $it") }
+            connectFailureReason?.let { throw IOException(it) }
             if (closed.get()) throw IOException("Mux stream $token is closed")
             if (!onWrite(data)) {
                 throw IOException("Failed to enqueue TRANSFER_DATA for stream $token")

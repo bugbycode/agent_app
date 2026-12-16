@@ -24,12 +24,15 @@ import com.example.proxy.ProxyTelemetryBus
 import com.example.proxy.ProxyTunnelManager
 import com.example.proxy.RoutingRuleMatcher
 import com.example.vpn.ProxyVpnService
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
@@ -72,6 +75,13 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
     private val _events = MutableSharedFlow<VpnUiEvent>(extraBufferCapacity = 8)
     val events: SharedFlow<VpnUiEvent> = _events.asSharedFlow()
 
+    private val vmExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        if (throwable !is CancellationException) {
+            ProxyTelemetryBus.log(LogLevel.ERROR, "UI", "界面后台操作异常: ${throwable.message}")
+            _events.tryEmit(VpnUiEvent.ShowMessage("操作失败: ${throwable.message ?: "未知错误"}"))
+        }
+    }
+
     val uiState: StateFlow<ProxyUiState> = combine(
         repository.serversFlow,
         repository.activeServerIdFlow,
@@ -99,6 +109,8 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
             testFeedback = values[9] as String?,
             hasAttemptedAutoConnect = values[10] as Boolean
         )
+    }.catch { err ->
+        ProxyTelemetryBus.log(LogLevel.ERROR, "UI", "状态流聚合异常: ${err.message}")
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5000),
@@ -111,7 +123,7 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun attemptAutoConnectOnLaunch() {
-        viewModelScope.launch {
+        viewModelScope.launch(vmExceptionHandler) {
             val settings = repository.settingsFlow.first()
             val activeServer = repository.getActiveServer()
             autoConnectAttempted.value = true
@@ -239,10 +251,13 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun testServerHandshake(profile: ProxyServerProfile) {
-        viewModelScope.launch {
+        viewModelScope.launch(vmExceptionHandler) {
             testingIds.update { it + profile.id }
-            val result = ProxyClientFactory.create(profile).testServerHandshake()
-            testingIds.update { it - profile.id }
+            val result = try {
+                ProxyClientFactory.create(profile).testServerHandshake()
+            } finally {
+                testingIds.update { it - profile.id }
+            }
 
             result.fold(
                 onSuccess = { latency ->

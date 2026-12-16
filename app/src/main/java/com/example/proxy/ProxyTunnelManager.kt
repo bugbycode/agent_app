@@ -399,7 +399,7 @@ object ProxyTunnelManager {
         runCatching {
             cm.registerNetworkCallback(request, object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    ensureAliveOnForeground()
+                    runCatching { ensureAliveOnForeground() }
                 }
             })
         }
