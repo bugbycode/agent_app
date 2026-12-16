@@ -3,6 +3,7 @@ package com.example.proxy
 import com.example.model.LogLevel
 import com.example.model.ProxyProtocol
 import com.example.model.ProxyServerProfile
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -23,7 +24,10 @@ interface ProxyStream : Closeable {
     fun shutdownOutput() {}
 }
 
-class SocketProxyStream(private val socket: Socket) : ProxyStream {
+class SocketProxyStream(
+    private val socket: Socket,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+) : ProxyStream {
     private val input = socket.getInputStream()
     private val output = socket.getOutputStream()
 
@@ -31,7 +35,16 @@ class SocketProxyStream(private val socket: Socket) : ProxyStream {
         return input.read(buffer)
     }
 
+    override suspend fun readSuspending(buffer: ByteArray): Int = withContext(ioDispatcher) {
+        input.read(buffer)
+    }
+
     override fun write(data: ByteArray) {
+        output.write(data)
+        output.flush()
+    }
+
+    override suspend fun writeSuspending(data: ByteArray) = withContext(ioDispatcher) {
         output.write(data)
         output.flush()
     }

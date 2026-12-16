@@ -35,6 +35,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import java.io.EOFException
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -50,7 +51,7 @@ import java.net.SocketTimeoutException
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
-import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -109,11 +110,11 @@ class TunPacketEngine(
     private val tunIoDispatcher = tunIoExecutor.asCoroutineDispatcher()
 
     private val blockingSocketExecutor = ThreadPoolExecutor(
-        8,
-        96,
+        16,
+        600,
         30L,
         TimeUnit.SECONDS,
-        LinkedBlockingQueue(4096),
+        SynchronousQueue(),
         { r ->
             Thread(r, "NetRelay-SocketIO-${socketThreadSeq.incrementAndGet()}").apply {
                 isDaemon = true
@@ -129,7 +130,7 @@ class TunPacketEngine(
     }
     private val blockingSocketDispatcher = blockingSocketExecutor.asCoroutineDispatcher()
 
-    private val engineScope = CoroutineScope(SupervisorJob() + blockingSocketDispatcher + engineExceptionHandler)
+    private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default + engineExceptionHandler)
     private val dnsSemaphore = Semaphore(MAX_CONCURRENT_DNS_QUERIES)
     private val pendingDnsQueries = AtomicInteger(0)
     private val ownsProxyClient: Boolean = sharedProxyClient == null
@@ -713,9 +714,9 @@ class TunPacketEngine(
         }
     }
 
-    private fun queryFirstLocalDns(candidates: List<String>, dnsPayload: ByteArray): ByteArray? {
+    private suspend fun queryFirstLocalDns(candidates: List<String>, dnsPayload: ByteArray): ByteArray? {
         for (dnsIp in candidates) {
-            val resp = runCatching { queryDnsDirectUdp(dnsIp, dnsPayload) }.getOrNull()
+            val resp = suspendRunCatching { queryDnsDirectUdp(dnsIp, dnsPayload) }.getOrNull()
             if (resp != null && resp.isNotEmpty()) {
                 return resp
             }
@@ -723,15 +724,19 @@ class TunPacketEngine(
         return null
     }
 
-    private fun connectLocalSocket(host: String, port: Int, timeoutMs: Int): SocketProxyStream {
+    private suspend fun connectLocalSocket(
+        host: String,
+        port: Int,
+        timeoutMs: Int
+    ): SocketProxyStream = withContext(blockingSocketDispatcher) {
         val socket = Socket()
-        return try {
+        try {
             if (!protectSocket(socket)) {
                 throw IllegalStateException("protect() failed for local direct socket")
             }
             socket.tcpNoDelay = true
             socket.connect(InetSocketAddress(host, port), timeoutMs)
-            SocketProxyStream(socket)
+            SocketProxyStream(socket, blockingSocketDispatcher)
         } catch (t: Throwable) {
             runCatching { socket.close() }
             throw t
@@ -804,7 +809,7 @@ class TunPacketEngine(
                 )
                 val allowDirectResetFailover = allowAutoResetFailover && bestRule?.autoDetected == true
                 val connectTimeout = if (allowDirectResetFailover) LOCAL_PROBE_TIMEOUT_MS else LOCAL_CONNECT_TIMEOUT_MS
-                val localAttempt = runCatching {
+                val localAttempt = suspendRunCatching {
                     connectLocalSocket(dstHost, dstPort, connectTimeout)
                 }
                 val stream = localAttempt.getOrNull()
@@ -1145,11 +1150,11 @@ class TunPacketEngine(
         }
     }
 
-    private fun probeLocalTarget(
+    private suspend fun probeLocalTarget(
         dstHost: String,
         dstPort: Int
     ): LocalProbeOutcome {
-        return runCatching {
+        return suspendRunCatching {
             val stream = connectLocalSocket(dstHost, dstPort, LOCAL_PROBE_TIMEOUT_MS)
             LocalProbeOutcome.Reachable("端口可达", stream)
         }.getOrElse { err ->
@@ -1324,7 +1329,7 @@ class TunPacketEngine(
                 onAttemptOutcome(RouteOutcome.AUTO_LOCAL)
                 val cacheKey = "$targetLabel:$dstPort"
                 val alreadyVerified = probeCache[cacheKey] == ProbeDecision.LOCAL_DIRECT
-                val localAttempt = runCatching {
+                val localAttempt = suspendRunCatching {
                     connectLocalSocket(
                         dstHost,
                         dstPort,
@@ -1473,19 +1478,20 @@ class TunPacketEngine(
         return result
     }
 
-    private fun queryDnsDirectUdp(dnsIp: String, query: ByteArray): ByteArray? {
-        val socket = DatagramSocket()
-        return socket.use { ds ->
-            if (!protectDatagram(ds)) return null
-            ds.soTimeout = 2000
-            val addr = InetAddress.getByName(dnsIp)
-            ds.send(DatagramPacket(query, query.size, addr, 53))
-            val recvBuf = ByteArray(1500)
-            val resp = DatagramPacket(recvBuf, recvBuf.size)
-            ds.receive(resp)
-            recvBuf.copyOfRange(0, resp.length)
+    private suspend fun queryDnsDirectUdp(dnsIp: String, query: ByteArray): ByteArray? =
+        withContext(blockingSocketDispatcher) {
+            val socket = DatagramSocket()
+            socket.use { ds ->
+                if (!protectDatagram(ds)) return@withContext null
+                ds.soTimeout = 2000
+                val addr = InetAddress.getByName(dnsIp)
+                ds.send(DatagramPacket(query, query.size, addr, 53))
+                val recvBuf = ByteArray(1500)
+                val resp = DatagramPacket(recvBuf, recvBuf.size)
+                ds.receive(resp)
+                recvBuf.copyOfRange(0, resp.length)
+            }
         }
-    }
 
     private fun sendRst(
         srcIp: Int,

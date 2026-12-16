@@ -18,6 +18,7 @@ import com.example.proxy.RoutingRuleMatcher
 import com.example.proxy.Socks5TunnelClient
 import com.example.vpn.packet.IpPacketCodec
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -1128,6 +1129,49 @@ class ProxyProtocolUnitTest {
         }
         assertNotNull(caughtIo)
         assertTrue(caughtIo!!.message!!.contains("服务端拒绝目标建连"))
+    }
+
+    @Test
+    fun `blocking socket streams on synchronous queue executor do not starve default dispatcher past 8 concurrent connections`() = runBlocking {
+        val executor = java.util.concurrent.ThreadPoolExecutor(
+            8,
+            64,
+            10L,
+            java.util.concurrent.TimeUnit.SECONDS,
+            java.util.concurrent.SynchronousQueue()
+        )
+        val blockingDispatcher = executor.asCoroutineDispatcher()
+        val server = java.net.ServerSocket(0, 32, java.net.InetAddress.getByName("127.0.0.1"))
+        val accepted = mutableListOf<java.net.Socket>()
+        val streams = mutableListOf<com.example.proxy.SocketProxyStream>()
+        try {
+            val acceptJob = async(kotlinx.coroutines.Dispatchers.IO) {
+                repeat(12) {
+                    accepted.add(server.accept())
+                }
+            }
+            val readJobs = (0 until 12).map {
+                val client = java.net.Socket("127.0.0.1", server.localPort)
+                val stream = com.example.proxy.SocketProxyStream(client, blockingDispatcher)
+                streams.add(stream)
+                async(kotlinx.coroutines.Dispatchers.Default) {
+                    runCatching { stream.readSuspending(ByteArray(16)) }.getOrDefault(-1)
+                }
+            }
+            acceptJob.await()
+            delay(60)
+            // Even with 12 concurrent blocking socket reads (>8), Dispatchers.Default remains responsive
+            val quickTask = async(kotlinx.coroutines.Dispatchers.Default) { 42 }
+            assertEquals(42, quickTask.await())
+            streams.forEach { it.close() }
+            readJobs.forEach { it.await() }
+        } finally {
+            accepted.forEach { runCatching { it.close() } }
+            streams.forEach { runCatching { it.close() } }
+            runCatching { server.close() }
+            runCatching { blockingDispatcher.close() }
+            runCatching { executor.shutdownNow() }
+        }
     }
 }
 
